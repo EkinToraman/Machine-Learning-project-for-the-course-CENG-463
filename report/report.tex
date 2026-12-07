@@ -1,0 +1,1721 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+\usepackage{xurl}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black,citecolor=blue!60!black]{hyperref}
+
+\graphicspath{{figures/}}
+\setlist{itemsep=2pt,topsep=3pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+
+% ------------------------------------------------------------------
+% FILL IN THESE THREE VALUES (they appear in red until replaced)
+\newcommand{\placeholder}[1]{\textcolor{red}{[#1]}}
+\newcommand{\studentname}{Ekin Toraman}
+\newcommand{\studentid}{320201112}
+\newcommand{\repolink}{\url{https://github.com/EkinToraman/Machine-Learning-project-for-the-course-CENG-463}}
+% ------------------------------------------------------------------
+
+\newcommand{\ft}[1]{\texttt{#1}}
+\newcommand{\pmv}{\ensuremath{\pm}}
+
+\pagestyle{plain}
+
+\title{\textbf{CENG463 Take-Home Midterm}\\[4pt]
+\large A Complete Machine-Learning Workflow: Leakage Control, Classification,\\
+Regression, Tree Ensembles and Defensible Model Selection}
+\author{\studentname \quad (ID: \studentid)}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+This report covers the full machine-learning workflow on two real datasets. A survey of 4,464
+university students in Bangladesh is used for binary classification of depression (Questions 1, 2, 4
+and 5). The \emph{Most Streamed Spotify Songs 2023} dataset is used to predict the number of streams of a
+song (Question~3). Every learned transformation is fitted inside scikit-learn pipelines on training
+folds only, all tuning uses cross-validation on the training partition, and each test set is opened
+once at the end. On the classification task, a feature with an 81\% association with the target
+(\ft{Health\_condition}) was identified as a target proxy and excluded; a controlled demonstration
+shows how an invalid target encoding inflates cross-validated macro-F1 from 0.609 to 0.804. Among
+six tuned candidates, the Random Forest had the best cross-validated macro-F1 (0.649), but a frozen
+multi-criteria rule that also weighs robustness, interpretability, simplicity and cost selected
+Logistic Regression, which reached a test macro-F1 of 0.611 [0.579, 0.641] and found 73\% of the
+depressed test students. On the regression task, the target was modelled as $\log_{10}$(streams);
+without the leaky popularity columns, the best test $R^2$ was 0.27, and playlist and chart columns raise
+it to about 0.72 only by measuring the same popularity as the target.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%====================================================================
+\section{Introduction, research questions and datasets}
+%====================================================================
+
+A good test score is only meaningful if the data pipeline and the evaluation protocol that produced
+it are sound. The study therefore treats the protocol itself as an object of analysis: how the data
+are split, which transformations may see which rows, how hyperparameters are chosen, how uncertain
+the comparisons are, and how a final model is chosen on more than one number.
+
+\subsection{Research questions}
+\begin{description}[leftmargin=1.2cm,style=nextline]
+\item[RQ1] What does a trustworthy data pipeline look like for this classification task, and how large
+  are the errors introduced by invalid procedures such as target-derived features or preprocessing
+  outside the cross-validation loop? (Question~1)
+\item[RQ2] How do Logistic Regression, Naive Bayes and $k$-NN compare when their representations,
+  hyperparameters and class-imbalance handling are tuned under one protocol, and what errors do they
+  make? (Question~2)
+\item[RQ3] How do model complexity and regularisation affect the prediction of a continuous,
+  heavily skewed target, and what limits the achievable accuracy? (Question~3)
+\item[RQ4] What do single trees, bagging and boosting add over the best non-tree classifier, and how
+  reliable are their feature importances? (Question~4)
+\item[RQ5] Which classifier should be deployed when predictive performance, robustness,
+  interpretability, cost and implementation complexity are all considered? (Question~5)
+\end{description}
+
+\subsection{Datasets}
+
+\begin{table}[H]
+\centering\small
+\caption{The two datasets used in the study.}
+\label{tab:datasets}
+\begin{tabularx}{\textwidth}{@{}l X X@{}}
+\toprule
+ & \textbf{D1: Student Depression} (Q1, Q2, Q4, Q5) & \textbf{D2: Spotify 2023} (Q3) \\
+\midrule
+Source & Student Depression Dataset, Kaggle~\cite{depdata} & Most Streamed Spotify Songs 2023, Kaggle~\cite{spotify} \\
+Domain & Mental health of university students in Bangladesh; one row = one student & The most streamed Spotify songs of 2023; one row = one song \\
+Task & Binary classification & Numerical regression \\
+Target & \ft{Depression}: Yes / No & \ft{streams} (cumulative stream count); modelled as $\log_{10}$(streams) \\
+Size & 4,464 rows $\times$ 13 columns (12 features + target) & 953 rows $\times$ 24 columns (952 after cleaning) \\
+Feature types & 4 numeric (\ft{Age}, \ft{Current\_semester}, \ft{CGPA}, \ft{Cost\_without\_study}); 3 binary (\ft{Gender}, \ft{Living\_style}, \ft{friend\_circle}); 5 multi-level categorical (\ft{Family\_background}, \ft{Relationship\_status}, \ft{Marital\_status}, \ft{Health\_condition}, \ft{Home\_division}) & Release date (year/month/day), artist count, 7 popularity columns (playlist counts, chart positions), BPM, key, mode and 7 audio percentages; track and artist names \\
+Class / target distribution & No: 3,263 (73.1\%), Yes: 1,201 (26.9\%); about 2.7 : 1 & Right-skewed: training mean 507.7\,M, median 284.2\,M, skewness 1.91 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+%====================================================================
+\section{Data audit, preprocessing and leakage controls}
+%====================================================================
+
+\subsection{Audit of the classification dataset (Q1a)}
+\label{sec:audit}
+
+\textbf{Missing values and duplicates.} No column has missing values, there are no fully duplicated
+rows, and no rows share identical features but a different label (a sign of label noise). The data
+were cleaned before publication on Kaggle; imputers are still kept in all pipelines so that the
+models keep working when values are missing at prediction time (tested in Section~\ref{sec:robust}).
+
+\textbf{Anomalous values.} Two complementary checks were run: Tukey's $1.5\times$IQR rule~\cite{tukey} for statistical
+outliers and domain rules for impossible or implausible values. The IQR rule flags 12 low
+\ft{CGPA} values (minimum 2.25, valid on the 0--4 scale) and 36 high living costs (up to 32,000),
+which look like genuine wealthy students. The domain rules flag 42 rows with
+\ft{Current\_semester}~$=0$ (semesters start at 1), 41 rows with semester $\geq 12$ (unusually long for an
+8-semester degree), 2 rows with a living cost of 0, and 18 students aged $\leq 19$ who are already
+in semester~7 or later. Because each issue affects at most 42 rows (under 1\%), the rows are kept
+and documented; scaling and imputation inside the pipelines limit their influence.
+
+\textbf{Potentially problematic predictors.} The association of every feature with the target was
+measured on a 0--1 scale: Cram\'er's $V$ for categorical features and the absolute point-biserial
+correlation $|r|$ for numeric ones. Following Cohen's effect-size benchmarks~\cite{cohen} (0.10 small,
+0.30 medium, 0.50 large), a feature with an association of at least 0.50 is treated as a suspected
+shortcut or leakage feature and dropped. Real risk factors for depression are expected to have
+small-to-medium effects; a single survey answer with a large effect is more likely to measure the
+outcome itself. The test was first computed on all rows and then repeated on the training partition
+only (Table~\ref{tab:assoc}), so that the decision does not depend on test labels. Every keep/drop
+decision is identical.
+
+\begin{table}[H]
+\centering\small
+\caption{Association of each feature with \ft{Depression} (Cram\'er's $V$ or $|r_{pb}|$). Only
+\ft{Health\_condition} exceeds the 0.50 threshold.}
+\label{tab:assoc}
+\begin{tabular}{@{}lccl@{}}
+\toprule
+Feature & All rows (4,464) & Training only (3,571) & Decision \\
+\midrule
+\ft{Health\_condition} & 0.813 & 0.819 & \textbf{drop} (large effect) \\
+\ft{Relationship\_status} & 0.264 & 0.259 & keep \\
+\ft{Marital\_status} & 0.153 & 0.156 & keep \\
+\ft{friend\_circle} & 0.103 & 0.092 & keep \\
+\ft{CGPA} & 0.096 & 0.089 & keep \\
+\ft{Family\_background} & 0.093 & 0.085 & keep \\
+\ft{Home\_division} & 0.090 & 0.102 & keep \\
+\ft{Living\_style} & 0.036 & 0.041 & keep \\
+\ft{Age} & 0.034 & 0.027 & keep \\
+\ft{Current\_semester} & 0.018 & 0.018 & keep \\
+\ft{Cost\_without\_study} & 0.018 & 0.021 & keep \\
+\ft{Gender} & 0.007 & 0.002 & keep \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\ft{Health\_condition} is almost a perfect proxy for the target: every student rated \emph{Critical}
+(634) is depressed, no student rated \emph{Good} (1,162) is, and only 4.6\% of \emph{Normal} students
+are. Health status was most likely recorded together with, or as a consequence of, the depression
+outcome, and it would not be available before the diagnosis it is meant to predict. It is excluded
+from all models and used only in the leakage demonstration. Other problematic predictors are kept
+but noted: \ft{Home\_division} adds 8 levels with similar depression rates (22.4--32.0\%); the levels
+\emph{Complicated} (204 rows) and \emph{Separated} (120 rows) are rare, so their estimates are noisy;
+and \ft{Gender} (26.6\% vs.\ 27.3\%) and \ft{Living\_style} are weak. The numeric features are not
+strongly correlated with each other (largest $|r| = 0.33$, \ft{Age} vs.\ \ft{Current\_semester}). The
+strongest legitimate signals are \ft{Relationship\_status} (\emph{Single} 35.9\% vs.\ \emph{In a
+Relationship} 11.5\% depressed), \ft{Marital\_status}, \ft{friend\_circle} and \ft{Family\_background}.
+
+\textbf{Dataset audit table.} Table~\ref{tab:audittable} summarises the audit and records the
+decision taken for every column (saved as \ft{outputs/tables/q1e\_audit\_table.csv}).
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{Dataset audit table (Q1e). Counts are computed in the notebook.}
+\label{tab:audittable}
+\begin{tabularx}{\textwidth}{@{}l l c c X X@{}}
+\toprule
+Column & Type & Unique & IQR out. & Issue & Decision \\
+\midrule
+\ft{Age} & numeric & 12 & 0 & 18 students aged $\leq$19 in semester $\geq$7 & keep; median imputation + scaling \\
+\ft{Current\_semester} & numeric & 14 & 0 & 42 rows semester 0; 41 rows $\geq$12 & keep (few rows) \\
+\ft{CGPA} & numeric & 169 & 12 & low-end outliers, all within 0--4 & keep (valid) \\
+\ft{Cost\_without\_study} & numeric & 1,970 & 36 & 2 rows with cost 0; high costs look genuine & keep; target encoding only inside CV \\
+\ft{Gender} & binary & 2 & -- & weak predictor (26.6\% vs 27.3\%) & keep \\
+\ft{Family\_background} & categorical & 3 & -- & ordered levels; rate falls towards \emph{Rich} & keep \\
+\ft{Relationship\_status} & categorical & 3 & -- & rare level \emph{Complicated} (204) & keep; noisy level noted \\
+\ft{Marital\_status} & categorical & 3 & -- & rare level \emph{Separated} (120) & keep; noisy level noted \\
+\ft{Living\_style} & binary & 2 & -- & weak predictor (28.3\% vs 25.2\%) & keep \\
+\ft{friend\_circle} & binary & 2 & -- & informative (No 34.3\% vs Yes 24.0\%) & keep \\
+\ft{Health\_condition} & categorical & 4 & -- & near-perfect target proxy (Critical 100\%, Good 0\%) & \textbf{exclude}; Q1(d) demo only \\
+\ft{Home\_division} & categorical & 8 & -- & 8 levels, similar rates & keep; \ft{handle\_unknown} \\
+\ft{Depression} & target & 2 & -- & imbalanced: 26.9\% Yes & stratified splits; macro-F1, PR-AUC \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Partitions: stratified versus ordinary random sampling (Q1b)}
+
+The data are split once into a \textbf{stratified 80/20 training/test partition} (seed 23). Instead of
+a separate validation set, \textbf{stratified 5-fold cross-validation inside the training partition}
+is used for all tuning and held-out analyses. With only 1,201 depressed students, a 60/20/20 split
+would leave about 240 \emph{Yes} cases for validation, and the winning configuration could depend on
+which students land there; cross-validation uses every training row for validation exactly once and
+gives a mean and a standard deviation. The test partition is split off before any transformation is
+fitted. Exact sizes are given in Table~\ref{tab:partitions}.
+
+\begin{table}[H]
+\centering\small
+\caption{Exact partition sizes (seed 23).}
+\label{tab:partitions}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Partition & Rows & No & Yes & Yes rate \\
+\midrule
+Full data & 4,464 & 3,263 & 1,201 & 26.90\% \\
+Training (80\%) & 3,571 & 2,610 & 961 & 26.91\% \\
+Test (20\%) & 893 & 653 & 240 & 26.88\% \\
+Each CV validation fold & 714--715 & 522 & 192--193 & 26.89--26.99\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+To quantify the difference between the two sampling methods, the 80/20 split was repeated with 1,000
+seeds with and without stratification, and the CV fold assignment with 200 seeds using
+\ft{StratifiedKFold} and plain shuffled \ft{KFold}. Table~\ref{tab:strat} reports the absolute
+deviation of each partition's \emph{Yes} rate from its reference rate.
+
+\begin{table}[H]
+\centering\small
+\caption{Absolute class-proportion deviation in percentage points: mean / 95th percentile / maximum.}
+\label{tab:strat}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Partition & Random sampling & Stratified sampling \\
+\midrule
+Training (80\%), 1,000 splits & 0.26 / 0.61 / 0.99 & 0.007 / 0.007 / 0.007 \\
+Test (20\%), 1,000 splits & 1.03 / 2.44 / 3.95 & 0.028 / 0.028 / 0.028 \\
+CV fold ($\approx$714 rows), 200 seeds $\times$ 5 folds & 1.15 / 2.82 / 4.92 & 0.033 / 0.082 / 0.082 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\textwidth]{q1b_test_rate_hist.png}
+\caption{Mean test-set \emph{Yes} rate per block of 100 repeated splits. Stratified splits stay at the
+overall rate; random splits drift above and below it.}
+\label{fig:q1b_hist}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\textwidth]{q1b_fold_size_deviation.png}
+\caption{Left: deviation of CV-fold \emph{Yes} rates, stratified vs.\ random. Right: deviation of a
+random 80/20 test split for subsets of 100, 500 and 1,000 students and for the full data.}
+\label{fig:q1b_size}
+\end{figure}
+
+Stratification keeps every partition within 0.08 percentage points of the true rate; the remainder is
+rounding to whole rows. Random sampling misses by about 1 point on average and by almost 5 points in
+the worst fold (roughly 22\% or 32\% \emph{Yes} instead of 27\%). The effect grows as data shrink: with
+100 students, the random test rate deviates by 7.0 points on average and up to 27 points
+(Figure~\ref{fig:q1b_size}).
+
+\textbf{When each approach fails.} Ordinary random sampling fails when the data are small or a class
+is rare, so that a fold has too few (or no) minority examples and recall, F1 and PR-AUC become noisy or
+undefined, and when metrics are compared across partitions with different class ratios. Stratified
+sampling is not sufficient when rows are not independent (the same person in several rows needs
+group-aware splitting, e.g.\ \ft{StratifiedGroupKFold}), when there is a time order or distribution
+shift (a chronological split is needed), when a class has fewer members than folds, or when the target
+is continuous and must first be binned. Only the label is balanced, not rare feature levels.
+
+\subsection{Leakage-safe preprocessing pipelines (Q1c)}
+
+All preprocessing lives inside a scikit-learn~\cite{sklearn} \ft{Pipeline} together with the model, so imputers,
+scalers, encoders and bin edges learn their statistics only from the rows passed to \ft{fit}: the four
+fitting folds during cross-validation and the training partition in the final fit. Three
+preprocessors are used because the model families need different representations
+(Table~\ref{tab:prep}).
+
+\begin{table}[H]
+\centering\footnotesize
+\caption{The three preprocessors and the model families that use them.}
+\label{tab:prep}
+\begin{tabularx}{\textwidth}{@{}l X X X l@{}}
+\toprule
+Preprocessor & Numeric features & Categorical features & Unknown categories & Used by \\
+\midrule
+One-hot & median imputation $\rightarrow$ min--max scaling to [0,1] & most-frequent imputation $\rightarrow$ one-hot & all-zero row & LR, $k$-NN \\
+Naive Bayes & median imputation $\rightarrow$ quantile binning (\ft{n\_bins} tuned) & most-frequent imputation $\rightarrow$ ordinal codes & reserved code with equal likelihood for both classes & Categorical NB \\
+Ordinal & median imputation only & most-frequent imputation $\rightarrow$ ordinal codes & code $-1$ & DT, RF, AdaBoost, GB \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Which transformations matter for which family.} Scaling is required for $k$-NN (otherwise
+\ft{Cost\_without\_study}, in the thousands, dominates every distance) and for Logistic Regression
+(the L2 penalty treats all coefficients alike and the solver converges faster); it is irrelevant for
+Naive Bayes and trees, whose bins and split thresholds are invariant to monotonic rescaling. Linear
+models and $k$-NN need one-hot encoding to avoid a false order; Categorical NB models each feature as
+a categorical distribution and takes ordinal codes, with numeric features discretised; trees can
+isolate any level with a few splits, so compact ordinal codes suffice. Median imputation was chosen
+because it is robust to the cost outliers. The dataset has no text columns, so tokenisation and
+vectorisation do not apply.
+
+\textbf{Verification.} In CV fold~1 the preprocessors were fitted on the 2,856 fitting rows and
+applied to held-out rows in which \ft{Age} and \ft{Relationship\_status} were blanked and
+\ft{Home\_division} set to unseen levels. A missing \ft{Age} became the fitting-row median (23), i.e.\
+0.545 after scaling, $(23-17)/(28-17)$; a missing \ft{Relationship\_status} became \emph{Single}. The
+unseen division produced an all-zero one-hot row, code $-1$ for trees, and code 8 for Naive Bayes,
+whose likelihood (1.0) is identical for both classes so the feature is ignored for that student.
+
+\subsection{Controlled leakage demonstration (Q1d)}
+
+Five procedures were compared with the same model (Logistic Regression, balanced class weights) and
+the same stratified 5-fold splitter on the whole dataset. This section only compares procedures with
+each other; nothing from it is reused later. For every procedure the CV score \emph{as performed} is
+reported next to the score when the same step is refitted inside each fold; the difference is the
+inflation caused by leakage. The invalid procedures are labelled \textbf{INVALID} in the code, the
+table and the figure.
+
+\begin{table}[H]
+\centering\small
+\caption{Leakage demonstration: 5-fold CV on all 4,464 rows.}
+\label{tab:leak}
+\resizebox{\textwidth}{!}{\begin{tabular}{@{}lcccc c@{}}
+\toprule
+ & \multicolumn{2}{c}{As performed} & \multicolumn{2}{c}{Refitted in folds} & \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Procedure & Macro-F1 & ROC-AUC & Macro-F1 & ROC-AUC & Inflation \\
+\midrule
+A Proper pipeline (valid) & 0.609 & 0.719 & 0.609 & 0.719 & 0.000 \\
+B Target encoding before CV (\textbf{INVALID}) & \textbf{0.804} & \textbf{0.928} & 0.604 & 0.677 & \textbf{+0.201} \\
+C Target encoding inside pipeline (valid) & 0.612 & 0.722 & 0.612 & 0.722 & 0.000 \\
+D Scaling + \ft{SelectKBest} before CV (\textbf{INVALID}) & 0.573 & 0.697 & 0.573 & 0.697 & 0.000 \\
+E Proper pipeline + \ft{Health\_condition} & 0.958 & 0.992 & 0.958 & 0.992 & 0.000 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\textwidth]{q1d_leakage_demo.png}
+\caption{Reported CV macro-F1 versus the honest score when the same step is refitted inside each fold.}
+\label{fig:leak}
+\end{figure}
+
+\textbf{B (main demonstration).} Encoding \ft{Cost\_without\_study} by the mean target of each value,
+computed once from all labels, raises CV macro-F1 from 0.609 to 0.804 and ROC-AUC from 0.719 to 0.928.
+The improvement is not real: 36.0\% of the rows have a cost value that occurs only once, so for them
+the encoded column \emph{is} their own label, including in the held-out fold. Learned on the fitting
+folds only, the same encoding scores 0.604 / 0.677, below the valid baseline. \textbf{C} shows that
+target encoding itself is fine when it is cross-fitted inside the pipeline (0.612 / 0.722).
+\textbf{D} is invalid because the selector saw held-out labels, but on this dataset it causes no
+measurable inflation: with only 27 candidate columns and 4,464 rows, \ft{SelectKBest} picks exactly
+the same 8 columns in every CV round as on all rows. With many noisy features or few rows the
+selection would depend on the rows used and the score would be inflated. \textbf{E} shows a different
+kind of leakage: adding \ft{Health\_condition} gives macro-F1 0.958 with zero split-based inflation,
+because the problem lies in how the data were collected and is present in every fold. Only the audit
+(an 81\% association and a feature that is not available before diagnosis) reveals it.
+
+\subsection{Experimental protocol and failure modes (Q1e)}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.78\textwidth]{q1e_protocol_diagram.png}
+\caption{Experimental protocol for the classification study. The test partition is locked until the
+single final evaluation in Q5(e).}
+\label{fig:protocol}
+\end{figure}
+
+Six failure modes can invalidate results even when the code runs without error:
+\begin{enumerate}
+\item \textbf{Target leakage through a feature} (\ft{Health\_condition}, or a label-derived encoding).
+  Control: domain review in the audit, exclusion, label-based encodings only inside CV.
+\item \textbf{Preprocessing, selection or tuning that sees held-out data}, including choosing a model by
+  test score. The bias is invisible because the contaminated data also measure it. Control: every
+  transformation inside the pipeline; tuning by CV; test opened once after freezing.
+\item \textbf{Misleading metrics under imbalance}: always predicting \emph{No} gives 73\% accuracy.
+  Control: macro-F1 as the selection metric; per-class recall, confusion matrices and PR-AUC reported.
+\item \textbf{Non-independent or unrepresentative rows}: there is no student ID, so repeated respondents
+  cannot be ruled out, and a self-selected survey may not represent all students. Control: exact
+  duplicate check (none found); stated as a limitation.
+\item \textbf{Overfitting the validation process}: many configurations compared on the same folds favour
+  the lucky one. Control: mean $\pm$ SD, repeated CV with new seeds (Q5a), bootstrap intervals (Q5c).
+\item \textbf{Undetected data errors} (semester 0, living cost 0). Control: domain checks; affected rows
+  are few and documented.
+\end{enumerate}
+
+\subsection{Audit and preprocessing of the regression dataset (Q3a)}
+\label{sec:q3audit}
+
+\textbf{Note on the timing of Question 3.} I completed Question~3 about a month before the other
+questions. At that time I did not yet know that highly correlated predictors should be dropped or
+handled explicitly before modelling. I did, however, suspect that the playlist and chart columns were
+problematic, which is why I analysed every model in two versions, with and without these popularity
+columns. Both highly correlated pairs found in the audit involve playlist columns, so the version
+without popularity columns, on which the main conclusions rest, contains no pair with $|r|\geq 0.7$.
+The version with popularity columns keeps the correlated playlist features, and their effect on the
+coefficients is analysed in Q3(d) (Section~\ref{sec:q3results}).
+
+\textbf{Encoding and type checks.} Reading \ft{spotify-2023.csv} as UTF-8 failed; 33 of 955 lines
+contain bytes that are not valid UTF-8 (corrupted non-English song and artist names). The file was
+read as Latin-1, which accepts every byte; the names are not used as features. A type and validity
+check on every column found one corrupted target value (a string of other columns' values instead of
+a stream count, row of \emph{Love Grows}), which was removed (953 $\rightarrow$ 952 songs), and
+thousands separators in \ft{in\_deezer\_playlists} (79 values) and \ft{in\_shazam\_charts} (7 values),
+which were removed before converting to numbers.
+
+\textbf{Missing values.} \ft{key} is missing for 95 songs (10.0\%) and \ft{in\_shazam\_charts} for 50
+(5.3\%). Key C never appears in the data, so missing keys are assumed to be C (a hypothesis that cannot
+be confirmed from the data); a missing Shazam position is read as ``not on the chart'' (0). Both are
+fixed rules that learn nothing from the data, so applying them to the training and test sets separately,
+after the split, cannot leak information.
+
+\textbf{Partition.} An 80/20 split with seed 37 gives 761 training and 191 test songs. It is made once
+on the row numbers and applied to both versions of the data described below, so they contain exactly
+the same songs.
+
+\textbf{Target distribution and outliers.} On the training set, \ft{streams} is strongly right-skewed
+(mean 507.7\,M, median 284.2\,M, skewness 1.91, ``highly skewed'' by Bulmer's rule of thumb~\cite{bulmer}; Figure~\ref{fig:streams}), so the models predict
+$\log_{10}$(streams). The adjusted boxplot of Hubert and Vandervieren~\cite{hubert} was not used because it
+can fail for skewness below 3~\cite{adil}. Instead, the modified $z$-score of Iglewicz and
+Hoaglin~\cite{iglewicz,nist}, $M_i = 0.6745\,(x_i-\tilde{x})/\mathrm{MAD}$, was applied to
+$\log_{10}$(streams) on the training set with the threshold $|M_i|>3.5$. It flagged one song,
+\emph{Que Vuelvas} (2,762 streams, $M=-9.89$), whose count contradicts its own 763 Spotify playlists
+and chart position 26. It was removed from the training set only (760 songs); the test set was not
+changed.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{streams_distribution.png}
+\caption{Training-set distribution of \ft{streams} on the original and the $\log_{10}$ scale, before the
+outlier check. The isolated bar near 3.4 on the log scale is \emph{Que Vuelvas}.}
+\label{fig:streams}
+\end{figure}
+
+
+\textbf{Popularity columns as target leakage.} The three playlist counts and four chart positions are
+largely a \emph{consequence} of a song's popularity and are measured together with the streams; they
+would not be available for a new song. Two versions of the data are therefore analysed throughout:
+\textbf{without} popularity columns (the leakage-free model) and \textbf{with} them (to measure their
+effect). \textbf{Correlated predictors.} With the threshold $|r|\geq 0.7$~\cite{dormann}, the only
+highly correlated pairs are \ft{in\_spotify\_playlists} with \ft{in\_deezer\_playlists} ($r=0.83$) and
+with \ft{in\_apple\_playlists} ($r=0.71$); both exist only in the version with popularity columns.
+
+\textbf{Features and pipeline.} Fixed rules create song age relative to 2023 in four groups (0, 1--4,
+5--9, 10+ years), the release third of the year, a collaboration flag, a 0/1 mode and, with popularity
+columns, a 0/1 ``on chart'' flag per chart; names are dropped. Inside the pipeline, numeric features are
+min--max scaled, \ft{key}, age group and release third are one-hot encoded (unknown categories
+ignored), and playlist counts are transformed with $\log(1+x)$ and then scaled. All learned steps are
+refitted inside every CV fold.
+
+%====================================================================
+\section{Methods and experimental design}
+%====================================================================
+
+\textbf{Question 1} establishes the data audit, partitions, the three pipelines and the leakage
+demonstration described in Section~2.
+
+\textbf{Question 2} trains a majority-class Dummy, Logistic Regression (one-hot + scaled), Categorical
+Naive Bayes (binned numeric features; Gaussian NB on the one-hot representation as a comparison) and
+$k$-NN (one-hot + scaled). Each model is tuned over two hyperparameters (Table~\ref{tab:grids}) and
+evaluated on out-of-fold (OOF) predictions with accuracy, macro-F1, per-class precision, recall and F1,
+confusion matrices, ROC-AUC and PR-AUC. Class imbalance is studied with one controlled intervention
+per model: class weights (LR), a uniform prior (NB) and training-only random oversampling inside each
+fit ($k$-NN). The 20 most confident OOF errors of the finalised Logistic Regression are analysed.
+
+\textbf{Question 3} fits a Dummy regressor, OLS, Ridge, Lasso and a decision-tree regressor on both
+versions of the Spotify data. Complexity is varied through tree depth (1--10) to draw training versus
+validation curves; Ridge and Lasso are tuned over $\alpha$ with leave-one-out and 5-fold CV and
+evaluated with nested CV; coefficient paths show shrinkage, sparsity and the effect of correlated
+predictors; MAE, RMSE and $R^2$ are reported on the log scale and in millions of streams, with
+prediction and residual plots and an investigation of the largest residuals.
+
+\textbf{Question 4} trains a Decision Tree, Random Forest~\cite{breiman}, AdaBoost~\cite{freund} (stumps) and Gradient Boosting~\cite{friedman}
+(depth-3 trees) on the ordinal representation, with balanced class weights (trees, forest) or the
+equivalent balanced sample weights computed inside each training fold (boosting). The strongest
+non-tree classifier from Q2 by tuned CV macro-F1 ($k$-NN) is the reference. Gini and entropy are
+compared; tree diversity is measured as the mean pairwise correlation of tree outputs on held-out
+folds; boosting is examined with staged predictions; built-in importance is cross-checked against
+permutation importance on held-out folds.
+
+\textbf{Question 5} carries six finalised candidates forward (Logistic Regression, Categorical NB,
+$k$-NN, Decision Tree, Random Forest, Gradient Boosting; AdaBoost is dominated by Gradient Boosting).
+It compares their CV scores and fold variation, runs a robustness study with missing feature values,
+estimates a paired bootstrap interval for model differences, builds a weighted multi-criteria table
+with a sensitivity analysis, freezes everything, and evaluates all candidates once on the test set.
+
+%====================================================================
+\section{Validation scheme, tuning grids, random seeds and computing environment}
+%====================================================================
+
+\subsection{Validation scheme}
+\begin{itemize}
+\item \textbf{Classification (D1):} stratified 80/20 split (seed 23); stratified 5-fold CV inside the
+  training partition (shuffled, seed 23) for every tuning and held-out analysis; selection metric
+  \textbf{macro-F1}. In Q5(a) the candidates are re-evaluated with $5\times5$ repeated stratified CV
+  using new seeds (seed 123), 25 folds that played no part in tuning.
+\item \textbf{Regression (D2):} 80/20 split (seed 37); shuffled 5-fold \ft{KFold} (seed 37) used for every
+  model. Ridge and Lasso choose $\alpha$ with built-in leave-one-out CV (\ft{RidgeCV}, \ft{LassoCV}),
+  confirmed with 5-fold \ft{GridSearchCV} and scored with nested CV. Scoring metric for tuning:
+  RMSE on $\log_{10}$(streams).
+\item \textbf{Test sets:} opened once, after all settings were frozen.
+\end{itemize}
+
+\subsection{Search spaces}
+
+\begin{table}[H]
+\centering\small
+\caption{Hyperparameter search spaces (all selected by 5-fold CV on the training partition).}
+\label{tab:grids}
+\begin{tabularx}{\textwidth}{@{}l X r l@{}}
+\toprule
+Model & Grid & Configs & Selected \\
+\midrule
+Logistic Regression & $C \in \{0.001, 0.01, 0.1, 1, 10, 100\}$; class weight $\in$ \{none, balanced\} & 12 & $C=0.1$, balanced \\
+Categorical NB & $\alpha \in \{0.01, 0.1, 0.5, 1, 2, 5\}$; bins $\in \{3, 5, 8, 10\}$ & 24 & $\alpha=1$, 8 bins \\
+$k$-NN & $k \in \{1,3,5,11,21,31,51,75,101\}$; weights $\in$ \{uniform, distance\} & 18 & $k=5$, uniform \\
+Decision Tree & criterion $\in$ \{gini, entropy, log\_loss\}; max\_depth $\in \{2,3,4,5,6,8,10,\text{None}\}$; min\_samples\_leaf $\in \{1,5,10,20,50\}$; ccp\_alpha $\in \{0, 0.0005, 0.001, 0.002, 0.005\}$ & 600 & gini, 8, 20, 0.002 \\
+Random Forest & n\_estimators $\in \{50,100,200,400\}$; max\_depth $\in \{4,8,12,\text{None}\}$; max\_features $\in$ \{sqrt, 0.5, 1.0\} & 48 & 200, 12, 0.5 \\
+AdaBoost & n\_estimators $\in \{50,100,200,400\}$; learning rate $\in \{0.01,0.05,0.1,0.5,1.0\}$ & 20 & 400, 1.0 \\
+Gradient Boosting & same as AdaBoost & 20 & 400, 0.5 \\
+\midrule
+Ridge / Lasso (D2) & $\alpha$: 10 log-spaced values from $10^{-4}$ to $10^{2}$ & 10 & see Table~\ref{tab:q3alpha} \\
+Decision tree (D2) & max\_depth $\in \{1,\dots,10\}$ & 10 & 2 (without), 5 (with) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Random seeds and computing environment}
+
+Seeds: 23 for every split, model and simulation of the classification study (123 for the repeated CV),
+37 for the regression study. Bootstrap generators use the same seeds. The notebooks write
+\ft{requirements.txt} and \ft{environment.txt}; the environment is summarised in
+Table~\ref{tab:env}. No GPU was used. Both datasets are small, so no reduction of the data was necessary and every required
+comparison was run in full.
+
+\begin{table}[H]
+\centering\small
+\caption{Hardware and software environment.}
+\label{tab:env}
+\begin{tabular}{@{}ll@{}}
+\toprule
+OS & Windows 11 (10.0.26300) \\
+CPU & Intel64 Family 6 Model 183 (14 physical / 20 logical cores), no GPU \\
+RAM & 15.7 GB \\
+Python & 3.13.5 \\
+Packages & numpy 2.3.3, pandas 2.2.3, scipy 1.16.2, scikit-learn 1.6.1, matplotlib 3.10.6 \\
+Notebook & ipykernel 7.2.0, notebook 7.5.7 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%====================================================================
+\section{Results and interpretation}
+%====================================================================
+
+\subsection{Classification algorithms (Q2a--d)}
+
+\textbf{Default settings and the choice of Naive Bayes variant.} With default settings
+(Table~\ref{tab:q2a}) every real model's accuracy lies within about 2 points of the Dummy (0.731),
+while macro-F1 and the AUCs show that they have learned something. Gaussian NB on the one-hot data has a
+slightly higher default macro-F1 than Categorical NB but much lower accuracy and worse ranking
+(ROC-AUC 0.688 vs.\ 0.702, PR-AUC 0.427 vs.\ 0.449): the Gaussian assumption does not fit 0/1 dummy
+columns or skewed costs, so Categorical NB with binned numeric features is used.
+
+\begin{table}[H]
+\centering\small
+\caption{Q2(a): default settings, 5-fold stratified CV on the training set (mean $\pm$ SD).}
+\label{tab:q2a}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Model & Accuracy & Macro-F1 & ROC-AUC & PR-AUC \\
+\midrule
+Dummy (majority) & 0.731 \pmv{} 0.000 & 0.422 \pmv{} 0.000 & 0.500 \pmv{} 0.000 & 0.269 \pmv{} 0.000 \\
+Logistic Regression & 0.736 \pmv{} 0.010 & 0.538 \pmv{} 0.015 & 0.714 \pmv{} 0.009 & 0.448 \pmv{} 0.022 \\
+Categorical NB & 0.736 \pmv{} 0.008 & 0.567 \pmv{} 0.013 & 0.702 \pmv{} 0.021 & 0.449 \pmv{} 0.019 \\
+$k$-NN & 0.714 \pmv{} 0.012 & 0.602 \pmv{} 0.009 & 0.679 \pmv{} 0.025 & 0.393 \pmv{} 0.021 \\
+Gaussian NB (one-hot) & 0.593 \pmv{} 0.015 & 0.577 \pmv{} 0.013 & 0.688 \pmv{} 0.017 & 0.427 \pmv{} 0.014 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Tuning (Q2b).} Table~\ref{tab:q2b} and Figure~\ref{fig:q2b} show the result. For Logistic
+Regression, class weighting is the decisive hyperparameter: without weights macro-F1 never exceeds
+about 0.55 and collapses to the Dummy level for $C\leq 0.01$; with balanced weights the curve is flat
+from $C=0.1$ upward. For Naive Bayes the representation matters more than the smoothing: 3 bins are
+too coarse (about 0.54) and 8 bins are best. For $k$-NN, small neighbourhoods work best on macro-F1
+but overfit (training 0.725 vs.\ CV 0.602); with many neighbours most votes come from the majority
+class. All three tuned models end up close together (0.585--0.602), consistent with the weak
+associations found in the audit.
+
+\begin{table}[H]
+\centering\small
+\caption{Q2(b): selected hyperparameters (CV macro-F1, mean $\pm$ SD).}
+\label{tab:q2b}
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Model & Selected & CV macro-F1 & Default & Train \\
+\midrule
+Logistic Regression & $C=0.1$, balanced weights & 0.600 \pmv{} 0.012 & 0.538 & 0.607 \\
+Categorical NB & $\alpha=1$, 8 bins & 0.585 \pmv{} 0.006 & 0.567 & 0.600 \\
+$k$-NN & $k=5$, uniform weights & 0.602 \pmv{} 0.009 & 0.602 & 0.725 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q2b_tuning_curves.png}
+\caption{CV macro-F1 of every configuration; the circle marks the selected one.}
+\label{fig:q2b}
+\end{figure}
+
+\textbf{Evaluation (Q2c).} Each tuned model was evaluated on OOF predictions: every training student
+is predicted by the model fitted on the other four folds. Because the hyperparameters were chosen on
+the same folds, these scores are slightly optimistic for every model alike; Q5(a) re-checks them on
+new folds.
+
+\begin{table}[H]
+\centering\small
+\caption{Q2(c): tuned models, out-of-fold predictions (threshold 0.5).}
+\label{tab:q2c}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccccccccc@{}}
+\toprule
+ & & & \multicolumn{3}{c}{Class \emph{No}} & \multicolumn{3}{c}{Class \emph{Yes}} & & \\
+\cmidrule(lr){4-6}\cmidrule(lr){7-9}
+Model & Acc. & Macro-F1 & Prec. & Rec. & F1 & Prec. & Rec. & F1 & ROC-AUC & PR-AUC \\
+\midrule
+Dummy & 0.731 & 0.422 & 0.731 & 1.000 & 0.845 & 0.000 & 0.000 & 0.000 & 0.500 & 0.269 \\
+Logistic Regr. & 0.623 & 0.600 & 0.849 & 0.588 & 0.695 & 0.391 & \textbf{0.717} & 0.506 & \textbf{0.711} & \textbf{0.439} \\
+Categorical NB & \textbf{0.736} & 0.585 & 0.768 & 0.916 & 0.835 & \textbf{0.520} & 0.247 & 0.335 & 0.697 & \textbf{0.439} \\
+$k$-NN & 0.714 & \textbf{0.602} & 0.778 & 0.850 & 0.813 & 0.457 & 0.342 & 0.391 & 0.679 & 0.390 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q2c_confusion_matrices.png}
+\caption{OOF confusion matrices (rows: true class; columns: predicted class).}
+\label{fig:q2cm}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.88\textwidth]{q2c_roc_pr_curves.png}
+\caption{OOF ROC and precision--recall curves; dashed lines are the Dummy baselines.}
+\label{fig:q2roc}
+\end{figure}
+
+Each metric ranks the models differently. At the 0.5 threshold, Logistic Regression (with balanced
+weights) finds 689 of 961 depressed students at the cost of 1,075 false alarms, and its accuracy
+(0.623) falls below the Dummy; Categorical NB and $k$-NN are cautious and find only 237 and 329. The
+ROC and PR curves lie close together, so the models differ more in \emph{where they put the threshold}
+than in \emph{how well they rank} students; all rank clearly better than chance (PR-AUC 1.4--1.6 times
+the base rate).
+
+\textbf{Most useful measure.} \textbf{PR-AUC}, with \textbf{macro-F1} as its threshold-dependent
+companion. Accuracy is dominated by the 73\% majority (the Dummy scores 0.731 while finding no depressed
+student). ROC-AUC includes the false-positive rate, whose denominator is the large \emph{No} class, so it
+looks optimistic under imbalance. PR-AUC focuses on the minority class, has an interpretable baseline
+(0.269), and does not depend on the threshold. Macro-F1 is the best single number once a threshold is
+fixed, because both classes have equal weight; it is therefore the tuning metric. Recall of \emph{Yes}
+should always be reported beside it, because in screening a missed depressed student is the most costly
+error.
+
+\textbf{Class imbalance (Q2d).} Each intervention changes only the imbalance handling while every
+other hyperparameter stays at its tuned value (Table~\ref{tab:q2d}, Figure~\ref{fig:q2d}).
+
+\begin{table}[H]
+\centering\small
+\caption{Q2(d): one controlled imbalance intervention per model (OOF, 961 depressed / 2,610 not).}
+\label{tab:q2d}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+Model & Imbalance handling & Accuracy & Macro-F1 & Recall Yes & FN & FP \\
+\midrule
+Dummy & -- & 0.731 & 0.422 & 0.000 & 961 & 0 \\
+Logistic Regression & none & 0.733 & 0.506 & 0.102 & 863 & 90 \\
+ & balanced class weights & 0.623 & 0.600 & 0.717 & 272 & 1,075 \\
+Categorical NB & learned prior (73/27) & 0.736 & 0.585 & 0.247 & 724 & 219 \\
+ & uniform prior (50/50) & 0.603 & 0.584 & 0.721 & 268 & 1,150 \\
+$k$-NN & original training folds & 0.714 & 0.602 & 0.342 & 632 & 391 \\
+ & training-only oversampling & 0.622 & 0.588 & 0.621 & 364 & 985 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q2d_imbalance.png}
+\caption{Accuracy, macro-F1 and recall of \emph{Yes} without (blue) and with (orange) the intervention.}
+\label{fig:q2d}
+\end{figure}
+
+Without intervention all models make most errors on the minority class (LR finds 10\%, NB 25\%,
+$k$-NN 34\% of depressed students). Every intervention moves the decision towards \emph{Yes}: recall of
+\emph{Yes} rises 1.8--7 times and missed students fall by 42--68\%, while false alarms rise to
+985--1,150 and accuracy drops by 9--13 points. Macro-F1 changes little for NB and $k$-NN ($-0.001$,
+$-0.014$) and rises for LR ($+0.094$). The interventions mainly move the trade-off between the classes
+rather than create information. \textbf{Aggregate accuracy clearly conceals failures}: the Dummy is more
+accurate than every intervened model yet misses all 961 depressed students; the unweighted LR (0.733)
+misses 90\% of them; the most accurate model (NB, 0.736) misses 75\%.
+
+\subsection{Regression, regularisation and generalisation (Q3)}
+\label{sec:q3results}
+
+\textbf{Model comparison (Q3b).} Table~\ref{tab:q3cv} gives the 5-fold CV results; errors are in
+$\log_{10}$ units, so an MAE of 0.29 means a typical prediction is off by a factor of
+$10^{0.29}\approx 2$. Every model beats the Dummy. Without popularity columns all models explain about
+35--37\% of the variance; with them about 75--77\%. The pre-modelling expectation from the
+feature-by-target plots (OLS best, because \ft{bpm} and \ft{speechiness\_\%} looked linearly related)
+was not confirmed: the linear trends were weak, and the strongest signal, the song's age, was a
+categorical feature not shown in those plots.
+
+\begin{table}[H]
+\centering\small
+\caption{Q3(b): 5-fold CV on the training set (760 songs). Ridge/Lasso rows are nested-CV scores from
+Q3(d), in which the $\alpha$ search is repeated inside every outer fold; the tree uses depth 5 here.}
+\label{tab:q3cv}
+\begin{tabular}{@{}llccc@{}}
+\toprule
+Version & Model & $R^2$ & MAE ($\log_{10}$) & RMSE ($\log_{10}$) \\
+\midrule
+\multirow{5}{*}{without popularity} & Dummy & $-0.008$ \pmv{} 0.005 & 0.385 & 0.469 \\
+ & OLS & 0.351 \pmv{} 0.075 & 0.294 & 0.375 \\
+ & Ridge & 0.357 \pmv{} 0.073 & 0.294 & 0.374 \\
+ & Lasso & 0.361 \pmv{} 0.076 & 0.294 & 0.373 \\
+ & Decision tree (depth 5) & 0.348 \pmv{} 0.090 & 0.292 & 0.377 \\
+\midrule
+\multirow{5}{*}{with popularity} & Dummy & $-0.008$ \pmv{} 0.005 & 0.385 & 0.469 \\
+ & OLS & 0.745 \pmv{} 0.051 & 0.178 & 0.234 \\
+ & Ridge & 0.745 \pmv{} 0.051 & 0.178 & 0.234 \\
+ & Lasso & 0.756 \pmv{} 0.044 & 0.174 & 0.229 \\
+ & Decision tree (depth 5) & 0.770 \pmv{} 0.021 & 0.171 & 0.224 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Underfitting and overfitting (Q3c).} Figure~\ref{fig:q3c} shows training and validation $R^2$
+of the regression tree for depths 1--10. Without popularity columns, depth 1 underfits (training 0.25,
+validation 0.23: high bias); validation $R^2$ peaks at depth~2 ($\approx$0.40); from depth 3 onward
+training $R^2$ keeps rising (0.77 at depth 10) while validation $R^2$ falls to almost 0 (high
+variance). Depth 5, used in Q3(b), already overfits this version. With popularity columns the same
+pattern appears later: both curves rise until depth 5 (validation $\approx$0.77), after which training
+$R^2$ approaches 0.98 and validation drops to 0.66. Stronger predictors carry more real structure, so
+the tree can usefully ask more questions before it starts to memorise noise. The final trees use
+depth 2 (without) and 5 (with).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q3c_tree_depth_curve.png}
+\caption{Complexity curves of the regression tree: training vs.\ 5-fold validation $R^2$.}
+\label{fig:q3c}
+\end{figure}
+
+\textbf{Regularisation (Q3d).} Leave-one-out and 5-fold CV selected exactly the same $\alpha$ in all
+four cases (Table~\ref{tab:q3alpha}). Along the path (Figure~\ref{fig:q3alpha}) both curves are flat for
+small $\alpha$ (the model behaves like OLS); validation RMSE reaches a shallow minimum; past it both
+curves rise together as the penalty removes real signal (high bias). Lasso reaches the Dummy level
+(every coefficient 0) at $\alpha=0.2154$; Ridge degrades slowly because it never removes a coefficient.
+Regularisation helps very little: nested $R^2$ is only 0.006--0.010 above OLS without popularity
+columns, because 760 songs and 29--36 features leave little variance to remove. The
+one-standard-error rule shows that stronger penalties are statistically equivalent.
+
+\begin{table}[H]
+\centering\small
+\caption{Q3(d): tuning of $\alpha$.}
+\label{tab:q3alpha}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+Version & Model & $\alpha$ (LOO) & $\alpha$ (5-fold) & $\alpha$ (1-SE) & Non-zero coef. & Nested $R^2$ \\
+\midrule
+without & Ridge & 4.6416 & 4.6416 & 21.5443 & 29 / 29 & 0.357 \pmv{} 0.073 \\
+without & Lasso & 0.0022 & 0.0022 & 0.0100 & 14 / 29 & 0.361 \pmv{} 0.076 \\
+with & Ridge & 0.2154 & 0.2154 & 4.6416 & 36 / 36 & 0.745 \pmv{} 0.051 \\
+with & Lasso & 0.0022 & 0.0022 & 0.0022 & 11 / 36 & 0.756 \pmv{} 0.044 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\textwidth]{q3d_alpha_tuning.png}
+\caption{Training (dashed) and validation (solid, $\pm$1 SD) RMSE against $\alpha$. For Lasso, the green
+line counts the non-zero coefficients.}
+\label{fig:q3alpha}
+\end{figure}
+
+\textbf{Shrinkage versus sparsity.} Ridge penalises the sum of squared coefficients, so large
+coefficients shrink fastest but none becomes exactly zero; Lasso penalises absolute values, which pulls
+every coefficient towards zero with the same force, so small ones reach exactly zero. Without popularity
+columns (Figures~\ref{fig:q3shrink} and~\ref{fig:q3paths}), Ridge keeps all 29 coefficients at its
+selected $\alpha=4.64$ (smallest $|\beta|=0.0084$; even at $\alpha=100$ \ft{age\_group\_0} keeps
+$-0.303$ of its $-0.621$). Lasso removes features in order of importance: \ft{danceability\_\%} by
+$\alpha=0.0022$, \ft{bpm} by 0.01 and \ft{age\_group\_0} only at 0.2154. At its selected $\alpha$ Lasso keeps
+14 of 29 coefficients, dominated by the age groups (2023 releases $-0.751$, 1--4 years $-0.233$,
+5--9 years $+0.230$, 10+ years $+0.116$); \ft{danceability}, \ft{valence}, \ft{energy},
+\ft{liveness}, mode and 8 of 12 keys are exactly zero, at no cost in accuracy. The song's age is
+therefore the main predictor: older songs among the most streamed of 2023 have had more years to
+collect streams.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{q3d_shrinkage_sparsity.png}
+\caption{Coefficients of three example features against $\alpha$: Ridge shrinks, Lasso sets to zero.}
+\label{fig:q3shrink}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q3d_full_paths.png}
+\caption{All coefficient paths (version without popularity columns) and the number of non-zero
+coefficients.}
+\label{fig:q3paths}
+\end{figure}
+
+\textbf{Highly correlated predictors.} After the $\log(1+x)$ transform the three playlist columns
+correlate at 0.74--0.85. All models give most weight to Spotify playlists, and the total playlist
+weight is nearly the same (OLS 1.80, Ridge 1.78, Lasso 1.71), but refitting on each CV fold shows that
+the split between the correlated columns is unstable: the Deezer coefficient varies by a factor of 2--3,
+and when Spotify's rises Deezer's falls (Table~\ref{tab:q3corr}). The cross-validated penalties are weak,
+so they reduce this instability by only 10--20\%. Along the full path (Figure~\ref{fig:q3corr}) the
+difference becomes clear: Ridge spreads weight across the correlated columns (Spotify's share falls from
+0.74 to 0.36, the grouping effect), while Lasso selects (at $\alpha=0.0464$ it drops Apple entirely and
+keeps Spotify and Deezer). Correlated predictors do not hurt predictions, but individual coefficients
+must not be read as importances.
+
+\begin{table}[H]
+\centering\small
+\caption{Playlist coefficients (version with popularity columns) and their range over the 5 CV folds.}
+\label{tab:q3corr}
+\begin{tabular}{@{}lccc ccc@{}}
+\toprule
+ & \multicolumn{3}{c}{Full training set} & \multicolumn{3}{c}{Range across folds} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Feature & OLS & Ridge & Lasso & OLS & Ridge & Lasso \\
+\midrule
+\ft{in\_spotify\_playlists} & 1.335 & 1.286 & 1.250 & 0.207 & 0.186 & 0.167 \\
+\ft{in\_apple\_playlists} & 0.199 & 0.213 & 0.237 & 0.038 & 0.038 & 0.054 \\
+\ft{in\_deezer\_playlists} & 0.263 & 0.282 & 0.223 & 0.238 & 0.226 & 0.210 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{q3d_correlated_paths.png}
+\caption{Playlist coefficients along the $\alpha$ path: Ridge spreads, Lasso selects.}
+\label{fig:q3corr}
+\end{figure}
+
+\textbf{Validation metrics with units (Q3e).} Table~\ref{tab:q3val} scores every frozen model with OOF
+predictions from the same 5 folds (Ridge and Lasso repeat their $\alpha$ search inside each fold). $R^2$
+is unitless; MAE and RMSE are given in $\log_{10}$ units (a multiplicative factor) and in millions of
+streams after back-transforming with $10^{\hat y}$. In millions, the errors are dominated by a few
+songs with billions of streams, so the improvement over the Dummy looks smaller (MAE $-19\%$ without
+popularity columns) than on the log scale ($-24\%$); $10^{\hat y}$ also estimates the median, not the
+mean, of similar songs. Models are therefore compared on the log scale. The tree's lead is partly
+optimistic because its depth was chosen on the same folds.
+
+\begin{table}[H]
+\centering\small
+\caption{Q3(e): out-of-fold validation metrics of the frozen models.}
+\label{tab:q3val}
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+Version & Model & $R^2$ & MAE (log) & RMSE (log) & MAE (M) & RMSE (M) \\
+\midrule
+\multirow{5}{*}{without} & Dummy & $-0.003$ & 0.385 & 0.470 & 365 & 594 \\
+ & OLS & 0.358 & 0.294 & 0.376 & 297 & 498 \\
+ & Ridge & 0.363 & 0.293 & 0.375 & 297 & 501 \\
+ & Lasso & 0.369 & 0.293 & 0.373 & 297 & 499 \\
+ & Decision tree (depth 2) & 0.404 & 0.281 & 0.362 & 292 & 493 \\
+\midrule
+\multirow{5}{*}{with} & Dummy & $-0.003$ & 0.385 & 0.470 & 365 & 594 \\
+ & OLS & 0.751 & 0.178 & 0.234 & 177 & 304 \\
+ & Ridge & 0.751 & 0.178 & 0.234 & 177 & 304 \\
+ & Lasso & 0.761 & 0.174 & 0.230 & 175 & 304 \\
+ & Decision tree (depth 5) & 0.772 & 0.171 & 0.224 & 170 & 284 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The residual analysis and the final test evaluation of Q3 are reported in Sections~\ref{sec:q3resid}
+and~\ref{sec:q3test}.
+
+\subsection{Decision trees, bagging and boosting (Q4)}
+
+\textbf{Default models (Q4a).} With default settings the Decision Tree grows until every leaf is pure
+(training macro-F1 1.000, CV 0.591, ROC-AUC 0.592). The Random Forest also fits its training folds
+perfectly but ranks students best (ROC-AUC 0.730, PR-AUC 0.482). The two boosting models reach CV
+macro-F1 0.614 with a much smaller training/CV gap. The reference $k$-NN scores 0.602.
+
+\textbf{Single tree (Q4b).} \ft{entropy} and \ft{log\_loss} gave identical scores in all 200
+configurations (they are the same criterion in scikit-learn). The best Gini tree (depth 8,
+min\_samples\_leaf 20, ccp\_alpha 0.002) reached 0.625 \pmv{} 0.020 and the best entropy tree (depth 5,
+leaf 50, ccp\_alpha 0.002) 0.624 \pmv{} 0.014: a difference of 0.001, far below the fold SD, so the
+criterion does not matter here. Cost-complexity pruning was the most effective control (0.605 without
+pruning, 0.625 at 0.002, 0.558 at 0.005); \ft{max\_depth} rises from 0.547 at depth 2 (underfitting)
+to a plateau from depth 5; \ft{min\_samples\_leaf} barely matters once the tree is pruned. The tuned
+tree no longer overfits (training 0.640 vs.\ CV 0.625).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q4b_dt_tuning.png}
+\caption{Decision-tree tuning: best CV macro-F1 per value of each complexity control.}
+\label{fig:q4b}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q4b_small_tree.png}
+\caption{A small, readable tree (depth 3, Gini, min\_samples\_leaf 20, balanced weights; CV macro-F1
+0.582 \pmv{} 0.030). ``value'' shows class-weighted counts; with balanced weights a leaf predicts
+\emph{Yes} when its depressed share exceeds the base rate of 26.9\%.}
+\label{fig:smalltree}
+\end{figure}
+
+Three decision paths of the small tree:
+\begin{enumerate}
+\item \textbf{Single $\rightarrow$ CGPA $>2.98$ $\rightarrow$ living cost $>6{,}800$} (1,297 students,
+  36.9\% depressed, predicts \emph{Yes}): the largest leaf. Its sibling with cost $\leq 6{,}800$ (637
+  students) has 26.5\%, just below the base rate, and predicts \emph{No}.
+\item \textbf{Single $\rightarrow$ CGPA $\leq 2.98$} (310 students, 50.0\% depressed, predicts
+  \emph{Yes}): low grades combined with being single give the highest risk (44.0\% for CGPA $\leq 2.86$,
+  67.9\% for the narrow 2.86--2.98 band of 78 students, which is probably partly noise).
+\item \textbf{Not single $\rightarrow$ male $\rightarrow$ in a relationship} (218 students, 0 depressed,
+  predicts \emph{No}): being in a relationship is the strongest protective signal. A perfectly pure leaf of
+  218 students is unusual in a mental-health survey; this \ft{Gender} $\times$
+  \ft{Relationship\_status} combination behaves almost like a rule and may be an artefact of how the data
+  were collected or generated.
+\end{enumerate}
+
+\textbf{Random Forest (Q4c).} The selected forest (200 trees, depth 12, max\_features 0.5) reached
+CV macro-F1 0.652 \pmv{} 0.023 (training 0.944). Depth decides between under- and overfitting: at
+depth 4 training and CV are both about 0.59/0.58 (high bias); fully grown trees reach 1.000 on
+training but fall back to 0.60--0.62 on CV; depth 12 is best. More trees reduce variance: going from 50
+to 100--200 trees adds 0.002--0.009, and beyond 200 the curve is flat (Figure~\ref{fig:q4c}).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q4c_rf_tuning.png}
+\caption{Random Forest: training (dashed) vs.\ CV (solid) macro-F1 by depth, and CV macro-F1 by
+number of trees.}
+\label{fig:q4c}
+\end{figure}
+
+Averaging~\cite{esl} $B$ trees with variance $\sigma^2$ and pairwise correlation $\rho$ gives variance
+$\rho\sigma^2 + (1-\rho)\sigma^2/B$: more trees remove only the second term, and only lower
+correlation reduces the first. Table~\ref{tab:rfdiv} measures this on held-out folds. Bagging alone
+already decorrelates the trees ($\rho=0.285$); random feature selection lowers the correlation further
+(0.271) and increases the gain from averaging (+0.053 $\rightarrow$ +0.065), although each tree becomes
+slightly weaker. With only 11 features the effect is real but modest.
+
+\begin{table}[H]
+\centering\small
+\caption{Tree correlation and the gain from averaging (held-out folds, mean of 5 folds).}
+\label{tab:rfdiv}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+max\_features & Mean pairwise correlation & Single-tree macro-F1 & Forest macro-F1 & Gain \\
+\midrule
+sqrt (3 of 11) & 0.271 & 0.586 & 0.651 & +0.065 \\
+0.5 (5 of 11) & 0.284 & 0.589 & 0.652 & +0.063 \\
+1.0 (all 11, bagging) & 0.285 & 0.590 & 0.642 & +0.053 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Boosting (Q4d).} AdaBoost (stumps) reached 0.616 \pmv{} 0.011 at 400 estimators and learning
+rate 1.0 (training 0.637); Gradient Boosting (depth-3 trees) reached 0.640 \pmv{} 0.013 at 400
+estimators and learning rate 0.5 (training 0.975). Smaller learning rates need many more estimators:
+at 0.01, AdaBoost never moves past its first stump (0.547). AdaBoost barely overfits (fitting/held-out
+gap 0.007--0.022) because a sum of stumps is a simple additive model, which also limits it. Gradient
+Boosting fits aggressively: at learning rate 1.0 it peaks after 71 estimators (0.628) and then declines
+as it fits noise (training 0.999) (Figure~\ref{fig:q4d}).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q4d_boosting_staged.png}
+\caption{Macro-F1 against the number of estimators (staged predictions), held-out (solid) vs.\ fitting
+folds (dashed), for four learning rates.}
+\label{fig:q4d}
+\end{figure}
+
+Bagging trains strong, low-bias, high-variance trees \emph{independently} on bootstrap samples and averages
+them, reducing variance; adding trees cannot increase overfitting. Boosting trains weak, high-bias learners
+\emph{sequentially}, each correcting the current ensemble (AdaBoost reweights misclassified students;
+Gradient Boosting fits the gradient of the log-loss), which mainly reduces bias but can overfit when it
+runs too long or too fast. The number of estimators and the learning rate act together as the
+complexity control.
+
+\textbf{Comparison (Q4e).} Training time is the time to fit on the full training set (mean of 3 runs);
+inference time is measured on the training rows and scaled to 1,000 students (mean of 5 runs). Timings
+vary between runs; only their order of magnitude should be compared.
+
+\begin{table}[H]
+\centering\small
+\caption{Q4(e): tuned tree models and the Q2 reference (5-fold CV; timings from the final run).}
+\label{tab:q4e}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Model & Macro-F1 & Accuracy & ROC-AUC & PR-AUC & Train (s) & Infer. (ms/1,000) \\
+\midrule
+Decision Tree & 0.625 \pmv{} 0.020 & 0.655 & 0.704 & 0.409 & 0.027 & \textbf{3.5} \\
+\textbf{Random Forest} & \textbf{0.652} \pmv{} 0.023 & \textbf{0.732} & \textbf{0.737} & \textbf{0.501} & 1.10 & 25.9 \\
+AdaBoost & 0.616 \pmv{} 0.011 & 0.645 & 0.714 & 0.456 & 1.27 & 39.7 \\
+Gradient Boosting & 0.640 \pmv{} 0.013 & 0.707 & 0.702 & 0.458 & 1.82 & 8.3 \\
+$k$-NN (Q2 reference) & 0.602 \pmv{} 0.009 & 0.714 & 0.679 & 0.393 & \textbf{0.020} & 40.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The Random Forest is best on every quality metric (+0.050 macro-F1 over the reference). Every tuned tree
+model is at least as good as $k$-NN on macro-F1, partly because trees capture interactions (such as the
+gender $\times$ relationship pattern) that distances on one-hot columns cannot use well. The single tree is
+the cheapest to run and the only one a person can read; the ensembles take 1.1--1.8\,s to train;
+$k$-NN trains instantly but, together with AdaBoost, is the slowest to predict because it compares every
+new student with all stored training students.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q4e_feature_importance.png}
+\caption{Built-in (impurity) importance (top) vs.\ permutation importance on held-out CV folds
+(bottom; drop in macro-F1, 10 repeats per fold, error bars over folds).}
+\label{fig:q4imp}
+\end{figure}
+
+Permutation importance on held-out folds ranks \ft{Relationship\_status} first for all four models (a
+drop of 0.06--0.09 in macro-F1), followed by \ft{Cost\_without\_study} and \ft{CGPA}. The two methods
+agree for the single tree (Spearman 0.96) but less for the ensembles (RF 0.82, GB 0.84, AdaBoost 0.65),
+where built-in importance ranks \ft{Cost\_without\_study} first. Feature importance can be misleading in
+at least two ways:
+\begin{enumerate}
+\item \textbf{Impurity importance favours features with many distinct values} and is computed on the
+  training data the model has fitted. \ft{Cost\_without\_study} (1,970 values) offers hundreds of split
+  points, so a deep tree can always find one that reduces training impurity even when it only fits noise.
+  Examples: \ft{Current\_semester} has built-in importance 0.070 in AdaBoost but permutation importance
+  $-0.002$; \ft{Home\_division} gets 0.091 built-in in the forest but only 0.016 on held-out folds.
+\item \textbf{Related features share and hide each other's importance.} \ft{Age} and
+  \ft{Current\_semester} ($r=0.33$), and \ft{Relationship\_status} and \ft{Marital\_status}, overlap.
+  Built-in importance splits the credit arbitrarily; permutation importance underestimates both, because
+  the model falls back on the partner, and shuffling one creates impossible students (e.g.\
+  \emph{Married} but \emph{Single}).
+\end{enumerate}
+In addition, importance describes the model, not the world: a leaky feature such as
+\ft{Health\_condition} would dominate every ranking precisely because it is a consequence of the outcome.
+No test result influenced any choice in Q4.
+
+\subsection{Cross-validated comparison of the finalised candidates (Q5a)}
+
+\begin{table}[H]
+\centering\small
+\caption{Q5(a): six finalised candidates. Tuning folds: the 5 folds used for tuning. Repeated CV: $5\times5$
+stratified folds with new seeds (mean $\pm$ SD over 25 folds).}
+\label{tab:q5a}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Candidate & Tuning folds & \textbf{Repeated CV} & Min / max fold & ROC-AUC & PR-AUC & Recall Yes \\
+\midrule
+Random Forest & 0.652 \pmv{} 0.023 & \textbf{0.649} \pmv{} 0.021 & 0.616 / 0.699 & \textbf{0.738} & \textbf{0.493} & 0.462 \\
+Gradient Boosting & 0.640 \pmv{} 0.013 & 0.621 \pmv{} 0.018 & 0.584 / 0.675 & 0.692 & 0.446 & 0.472 \\
+Decision Tree & 0.625 \pmv{} 0.020 & 0.616 \pmv{} 0.021 & 0.575 / 0.654 & 0.706 & 0.415 & 0.688 \\
+Logistic Regression & 0.600 \pmv{} 0.012 & 0.602 \pmv{} 0.017 & 0.573 / 0.644 & 0.712 & 0.445 & \textbf{0.718} \\
+$k$-NN & 0.602 \pmv{} 0.009 & 0.597 \pmv{} 0.020 & 0.559 / 0.634 & 0.677 & 0.388 & 0.336 \\
+Categorical NB & 0.585 \pmv{} 0.006 & 0.582 \pmv{} 0.014 & 0.554 / 0.609 & 0.700 & 0.451 & 0.242 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\textwidth]{q5a_cv_variation.png}
+\caption{Fold-to-fold variation over 25 repeated-CV folds (dots), mean (black bar) and $\pm$1 SD (band).}
+\label{fig:q5a}
+\end{figure}
+
+Tuning optimism is visible and model-dependent: on the 25 fresh folds Gradient Boosting loses 0.019,
+the Decision Tree 0.009 and the Random Forest 0.003, while Logistic Regression and Categorical NB, whose
+tuning curves were flat, lose nothing. A single fold moves macro-F1 by about $\pm0.02$ (range
+$\approx 0.08$ within one model), whereas the SD of the five repeat means is only 0.001--0.008, so the
+spread comes from which students land in a fold. The Random Forest leads by 0.028 (about 1.3 fold SDs)
+and is also best on ROC-AUC and PR-AUC. The ranking depends on the metric: Logistic Regression and the
+Decision Tree find about 70\% of depressed students, the forest 46\% and NB 24\%.
+
+%====================================================================
+\section{Error analysis, robustness, uncertainty and limitations}
+%====================================================================
+
+\subsection{Error analysis of a finalised classifier (Q2e)}
+
+\textbf{Design.} The finalised Logistic Regression ($C=0.1$, balanced weights) is analysed on its OOF
+predictions, so each student is predicted by a fold model that did not see them; the test set is not
+used. Of 3,571 students it misses \textbf{272} depressed students (miss rate 28.3\%) and raises
+\textbf{1,075} false alarms (41.2\%). The 10 most confident misses and the 10 most confident false alarms
+were studied (Table~\ref{tab:q2ecases}). For a linear model the contribution of each feature to a
+student's log-odds, relative to an average student, is exact:
+$\beta^\top(z_i - \bar z)$ summed over each feature's one-hot columns, taken from the fold model that
+made the prediction. The feature pushing most strongly towards the wrong class is the error's
+\emph{main driver}.
+
+\begin{table}[H]
+\centering\scriptsize
+\caption{The 20 most confident OOF errors of Logistic Regression (F = female, M = male; contributions in
+log-odds).}
+\label{tab:q2ecases}
+\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{\begin{tabular}{@{}l c c l l l c c l l@{}}
+\toprule
+Error & P(Yes) & Sex & Family & Relationship & Marital & Friends & CGPA & Division & Main / second driver \\
+\midrule
+FN & 0.083 & F & Rich & In a Relationship & Married & Yes & 3.30 & Dhaka & In a Rel.\ ($-0.89$) / Married ($-0.61$) \\
+FN & 0.121 & M & Rich & Complicated & Separated & Yes & 3.92 & Sylhet & Complicated ($-0.88$) / Rich ($-0.58$) \\
+FN & 0.126 & F & Rich & In a Relationship & Married & Yes & 2.90 & Dhaka & In a Rel.\ ($-0.93$) / Rich ($-0.58$) \\
+FN & 0.129 & F & Rich & In a Relationship & Married & Yes & 3.25 & Dhaka & In a Rel.\ ($-0.93$) / Rich ($-0.58$) \\
+FN & 0.131 & F & Middle & In a Relationship & Married & Yes & 3.69 & Dhaka & In a Rel.\ ($-0.91$) / Married ($-0.50$) \\
+FN & 0.139 & F & Lower Mid. & In a Relationship & Married & Yes & 3.75 & Dhaka & In a Rel.\ ($-0.93$) / Married ($-0.56$) \\
+FN & 0.155 & F & Lower Mid. & In a Relationship & Married & Yes & 3.75 & Barisal & In a Rel.\ ($-0.93$) / Married ($-0.56$) \\
+FN & 0.159 & F & Rich & In a Relationship & Married & Yes & 3.47 & Dhaka & In a Rel.\ ($-0.91$) / Married ($-0.50$) \\
+FN & 0.162 & F & Lower Mid. & In a Relationship & Married & No & 3.96 & Dhaka & In a Rel.\ ($-0.89$) / Married ($-0.58$) \\
+FN & 0.179 & F & Rich & In a Relationship & Married & No & 2.98 & Dhaka & In a Rel.\ ($-0.89$) / Married ($-0.61$) \\
+\midrule
+FP & 0.876 & F & Lower Mid. & Single & Unmarried & Yes & 2.70 & Rajshahi & Cost 30,000 ($+0.59$) / Single ($+0.52$) \\
+FP & 0.858 & F & Middle & Single & Separated & No & 2.85 & Rangpur & Single ($+0.52$) / Rangpur ($+0.32$) \\
+FP & 0.827 & F & Middle & Single & Unmarried & No & 2.30 & Mymensingh & Single ($+0.52$) / CGPA 2.30 ($+0.52$) \\
+FP & 0.823 & F & Middle & Single & Unmarried & No & 3.58 & Rangpur & Single ($+0.52$) / Rangpur ($+0.32$) \\
+FP & 0.816 & F & Middle & Single & Unmarried & No & 3.26 & Rangpur & Single ($+0.52$) / Rangpur ($+0.32$) \\
+FP & 0.816 & F & Middle & Single & Unmarried & Yes & 3.25 & Rangpur & Single ($+0.50$) / Rangpur ($+0.37$) \\
+FP & 0.814 & F & Middle & Single & Unmarried & No & 3.00 & Rajshahi & Single ($+0.52$) / Female ($+0.29$) \\
+FP & 0.814 & F & Lower Mid. & Single & Unmarried & No & 2.79 & Chittagong & Single ($+0.54$) / Chittagong ($+0.29$) \\
+FP & 0.813 & F & Middle & Single & Unmarried & No & 3.00 & Rangpur & Single ($+0.52$) / Female ($+0.24$) \\
+FP & 0.810 & F & Middle & Single & Unmarried & No & 2.69 & Rajshahi & Single ($+0.52$) / CGPA 2.69 ($+0.33$) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Pattern 1 -- ``protective profile'' misses.} All 10 most confident misses are \emph{not single}
+(9 in a relationship and married, 1 complicated and separated), with P(\emph{Yes}) of only 0.08--0.18.
+\ft{Relationship\_status} lowers their log-odds by about 0.9, and \ft{Married} ($-0.5$ to $-0.6$) or
+\emph{Rich class} ($-0.58$) add to it; the group is also 9/10 female, 6/10 rich class and 8/10 from
+Dhaka, so several protective levels add up. Over all errors the model misses 96.4\% of depressed
+students in a relationship ($n=139$) and 100\% of those with status \emph{Complicated} ($n=20$): these
+154 students are 57\% of all misses but only 17\% of the depressed students. Miss rates are also high
+for \emph{Married} (78.8\%) and \emph{Rich class} (59.0\%) students.
+
+\textbf{Pattern 2 -- ``risk profile'' false alarms.} All 10 most confident false alarms are single, 9
+unmarried, all female, 8 without a friend circle, with mean CGPA 2.94 (vs.\ 3.47 for correctly cleared
+students) and P(\emph{Yes}) of 0.81--0.88. For 9 of them the main driver is \emph{Single} ($+0.50$ to
+$+0.54$); for one it is a very high living cost. Over all errors 73.2\% of non-depressed single students are
+flagged, and single students make up 1,055 of the 1,075 false alarms (98\%).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q2e_error_rates_by_level.png}
+\caption{OOF miss rate of depressed students (orange) and false-alarm rate of non-depressed students
+(blue) per feature level; dashed lines are the overall rates.}
+\label{fig:q2e}
+\end{figure}
+
+\textbf{Connection to the inputs.} Both patterns have one cause: the model works almost like the rule
+``single $\rightarrow$ Yes, not single $\rightarrow$ No''. \ft{Relationship\_status} is the only
+feature with a clear association (Cram\'er's $V$ 0.26; all other legitimate features $\leq 0.16$),
+and balanced class weights push the decision towards \emph{Yes}, so this one feature decides the class
+for most students. A linear model can only add contributions; it cannot express ``in a relationship,
+but at risk because of $X$''.
+
+\textbf{Proposed improvements} (each can be validated with the same CV, without test labels):
+(1) model interactions (\ft{Relationship\_status} $\times$ \ft{Gender}, \ft{Family\_background} or
+\ft{CGPA}) or use a tree model, as Q4 supports (the small tree separates non-single students by
+gender and cost, and the forest reaches 0.652); (2) choose the threshold on OOF predictions according
+to the relative cost of a miss and a false alarm; (3) collect more informative pre-diagnosis features
+such as sleep, stress, workload or a validated screening questionnaire; (4) review the labels of the
+most confident false alarms, since the survey instrument behind \ft{Depression} is undocumented; (5)
+monitor error rates per subgroup, because the high miss rates for married and rich-class students are a
+fairness issue for a screening tool.
+
+\subsection{Residual analysis of the regression models (Q3e)}
+\label{sec:q3resid}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{q3e_predictions_residuals.png}
+\caption{Out-of-fold predictions vs.\ actual values and residuals vs.\ predictions for the best
+validation model of each version (regression tree).}
+\label{fig:q3pred}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q3e_residual_diagnostics.png}
+\caption{Residual diagnostics for Lasso: predicted vs.\ actual, and residuals against the prediction,
+the actual value and the Spotify playlist count, with the mean residual in 10 groups ($\pm$1 SD).}
+\label{fig:q3diag}
+\end{figure}
+
+Without popularity columns the depth-2 tree has only four predictions (about 56, 133, 290 and 860
+million streams; Figure~\ref{fig:q3pred}), and each covers a very wide range of actual values. The
+residual patterns (Figure~\ref{fig:q3diag}) show:
+\begin{itemize}
+\item \textbf{No bias against the prediction:} the mean residual is about zero at every prediction level
+  ($r(\text{resid},\hat y)\approx 0$, skew close to 0).
+\item \textbf{Compression towards the mean:} residuals rise strongly with the actual value ($r=0.80$
+  without popularity columns; for least squares this equals $\sqrt{1-R^2}\approx 0.79$). Low-stream
+  songs are over-predicted and hits under-predicted, as any model with low $R^2$ must do.
+\item \textbf{The missing information is popularity:} without popularity columns the residuals correlate
+  with the Spotify playlist count, which is not an input ($r=0.57$); with these columns the correlation
+  disappears ($r=0.05$) and the residual SD falls from 0.37 to 0.23.
+\item \textbf{Heteroscedasticity with popularity columns:} the residual SD is about 45\% larger for the
+  lowest 25\% of predictions (0.278) than for the highest (0.193), because playlist and chart data carry
+  little information for small songs.
+\end{itemize}
+
+\begin{table}[H]
+\centering\scriptsize
+\caption{The 10 largest OOF residuals of the regression tree per version (residual in $\log_{10}$;
+$+1$ = under-predicted by a factor of 10).}
+\label{tab:q3resid}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l l c c r r r@{}}
+\toprule
+Version & Song & Year & Age group & Actual (M) & Predicted (M) & Residual \\
+\midrule
+without & MONTAGEM -- FR PUNK & 2012 & 10+ & 58.1 & 814.2 & $-1.15$ \\
+ & Blinding Lights & 2019 & 1--4 & 3,703.9 & 289.8 & $+1.11$ \\
+ & Flowers & 2023 & 0 & 1,316.9 & 133.1 & $+1.00$ \\
+ & Dance Monkey & 2019 & 1--4 & 2,864.8 & 294.1 & $+0.99$ \\
+ & Agudo M\'agico & 1930 & 10+ & 90.6 & 859.6 & $-0.98$ \\
+ & STAY (with Justin Bieber) & 2021 & 1--4 & 2,665.3 & 289.8 & $+0.96$ \\
+ & Mother I Sober & 2022 & 1--4 & 33.4 & 304.0 & $-0.96$ \\
+ & Heat Waves & 2020 & 1--4 & 2,558.0 & 289.8 & $+0.95$ \\
+ & As It Was & 2022 & 1--4 & 2,513.2 & 301.9 & $+0.92$ \\
+ & Cupid -- Twin Ver.\ (sped up) & 1997 & 10+ & 103.8 & 859.6 & $-0.92$ \\
+\midrule
+with & Can't Hold Us & 2011 & 10+ & 1,953.5 & 195.9 & $+1.00$ \\
+ & Locked Out Of Heaven & 2012 & 10+ & 1,481.3 & 151.0 & $+0.99$ \\
+ & Enemy (from \emph{Arcane}) & 2021 & 1--4 & 1,223.5 & 143.6 & $+0.93$ \\
+ & Take On Me & 1984 & 10+ & 1,479.1 & 195.9 & $+0.88$ \\
+ & Makeba & 2015 & 5--9 & 165.5 & 1,109.0 & $-0.83$ \\
+ & Why'd You Only Call Me When You're High? & 2013 & 10+ & 1,267.3 & 195.9 & $+0.81$ \\
+ & Cart\~ao B & 2023 & 0 & 71.6 & 13.8 & $+0.71$ \\
+ & S-Class & 2023 & 0 & 65.5 & 13.8 & $+0.68$ \\
+ & Pass The Dutchie & 1982 & 10+ & 195.9 & 882.7 & $-0.65$ \\
+ & Die For You & 2016 & 5--9 & 1,648.0 & 367.0 & $+0.65$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Investigation of the large residuals} (Table~\ref{tab:q3resid}). Without popularity columns:
+(i) \textbf{data errors in the release year}: \emph{MONTAGEM}, \emph{Agudo M\'agico} and \emph{Cupid --
+Twin Ver.} are recent viral remixes recorded as released in 2012, 1930 and 1997 (the original
+\emph{Cupid} was released in 2023), so they fall in the ``10+ years'' group of catalogue classics and are
+over-predicted about tenfold; the Q3(a) audit only checked that years are whole, non-negative numbers;
+(ii) \textbf{global megahits} (\emph{Blinding Lights}, \emph{Dance Monkey}, \emph{STAY}, \emph{Heat
+Waves}, \emph{As It Was}) receive their age group's average although they have 2.5--3.7 billion streams;
+nothing in the audio features separates a megahit from an ordinary song of the same age; (iii)
+\emph{Flowers} (a 2023 megahit) and \emph{Mother I Sober} (a little-streamed 2022 album track) break the
+age rule in opposite directions. With popularity columns: (i) \textbf{old catalogue hits} (\emph{Can't
+Hold Us}, \emph{Locked Out Of Heaven}, \emph{Take On Me}) collected their streams over a decade while
+the chart columns describe modest 2023 popularity, and some playlist values look inconsistent
+(\emph{Locked Out Of Heaven}: 0 Apple playlists); (ii) \emph{Enemy} has 1.2 billion streams but only 8
+Apple and 8 Deezer playlists, probably incomplete data; (iii) \textbf{viral revivals} (\emph{Makeba},
+\emph{Pass The Dutchie}) are on the 2023 charts but have not yet built a large stream total; (iv)
+\textbf{brand-new releases} (\emph{Cart\~ao B}, \emph{S-Class}) are under-predicted because playlist
+counts lag behind the streams of a new song.
+
+The residual patterns show that the largest errors do not come from a model that is too simple or too
+complex, but from \textbf{missing information} (popularity), a \textbf{time mismatch} between cumulative
+streams and 2023 popularity measures, and \textbf{data errors}. Better data would help more than another
+model: correct release years, a measure of how long a song has been streaming, and pre-release popularity
+signals such as the artist's previous success.
+
+\subsection{Robustness to missing feature values (Q5b)}
+\label{sec:robust}
+
+\textbf{Scenario.} Survey answers are often skipped, so feature values were blanked completely at random
+(MCAR) at prediction time with probability $p \in \{0, 10, 20, 30, 50\}\%$. Models were trained once per
+fold on clean data and their pipelines imputed the gaps. The held-out folds of the same 5-fold CV were
+used, each mask was drawn \textbf{once} per (fold, severity, repetition) from a fixed seed and applied to
+all six models, and every severity was repeated with 5 masks. The share of blanked cells matched the
+target (10.1, 20.1, 30.2 and 50.0\%).
+
+\begin{table}[H]
+\centering\small
+\caption{OOF macro-F1 under MCAR missingness (mean over 5 masks; mask SD $\leq 0.013$). Retention = mean
+of F1($p$)/F1(0) over the four corrupted severities.}
+\label{tab:q5b}
+\begin{tabular}{@{}lcccccc c@{}}
+\toprule
+Candidate & 0\% & 10\% & 20\% & 30\% & 50\% & Drop at 50\% & Retention \\
+\midrule
+Random Forest & \textbf{0.652} & \textbf{0.631} & \textbf{0.615} & \textbf{0.591} & \textbf{0.559} & $-0.093$ & 0.919 \\
+Gradient Boosting & 0.635 & 0.615 & 0.599 & 0.579 & 0.552 & $-0.084$ & 0.922 \\
+Decision Tree & 0.625 & 0.603 & 0.577 & 0.546 & 0.504 & $-0.121$ & 0.893 \\
+$k$-NN & 0.602 & 0.581 & 0.564 & 0.552 & 0.527 & $-0.075$ & \textbf{0.924} \\
+Logistic Regression & 0.600 & 0.583 & 0.567 & 0.543 & 0.503 & $-0.097$ & 0.914 \\
+Categorical NB & 0.585 & 0.567 & 0.548 & 0.529 & 0.487 & $-0.098$ & 0.911 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{q5b_robustness_missing.png}
+\caption{Macro-F1 against corruption severity (same masks for every model; bands: $\pm$1 SD over masks).}
+\label{fig:q5b}
+\end{figure}
+
+Every model degrades smoothly and stays well above the Dummy (0.422) even with half of all answers
+missing. The Random Forest is best at every severity. The single Decision Tree is the least robust: a
+student follows one path, so an imputed value at an important split sends them down the wrong branch,
+whereas ensembles average hundreds of trees that split on different features. $k$-NN loses least in
+relative terms. Imputation is not neutral: the most frequent levels (\emph{Single}, \emph{Unmarried}) are
+the high-risk ones, so the weighted LR and Decision Tree predict \emph{Yes} more often as missingness grows
+(recall 0.72 $\rightarrow$ 0.78 and 0.69 $\rightarrow$ 0.75), while NB and $k$-NN move the other way;
+part of the macro-F1 loss is a drift of the operating point. PR-AUC confirms the loss of ranking ability
+(Random Forest 0.49 $\rightarrow$ 0.35).
+
+\subsection{Uncertainty: paired bootstrap of model differences (Q5c)}
+
+The two best candidates by repeated-CV macro-F1 were compared, and the best model was also compared with
+Logistic Regression. \textbf{Predictions:} the clean OOF predictions, so both models predict every
+student once from the same folds. \textbf{Sampling unit:} the student (one training row, $n=3{,}571$);
+each resample draws 3,571 students with replacement and uses the \emph{same} students for both models,
+which preserves the pairing. \textbf{Resamples:} $B=10{,}000$ for macro-F1 and recall, 2,000 for
+PR-AUC (seed 23); 95\% percentile intervals~\cite{efron}.
+
+\begin{table}[H]
+\centering\small
+\caption{Paired bootstrap of $\Delta$ = A $-$ B on OOF predictions.}
+\label{tab:q5c}
+\resizebox{\textwidth}{!}{\begin{tabular}{@{}lccccc@{}}
+\toprule
+Comparison & Macro-F1 A / B & $\Delta$ macro-F1 [95\% CI] & $\Delta\leq0$ & $\Delta$ recall Yes [95\% CI] & $\Delta$ PR-AUC [95\% CI] \\
+\midrule
+RF $-$ GB & 0.652 / 0.635 & +0.017 [$-0.0004$, +0.034] & 2.9\% & $-0.028$ [$-0.059$, +0.003] & +0.048 [+0.021, +0.074] \\
+RF $-$ LR & 0.652 / 0.600 & +0.052 [+0.033, +0.070] & 0.0\% & $-0.247$ [$-0.279$, $-0.214$] & +0.055 [+0.025, +0.083] \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q5c_paired_bootstrap.png}
+\caption{Bootstrap distribution of the macro-F1 difference (black: observed; grey: 95\% interval).}
+\label{fig:q5c}
+\end{figure}
+
+\textbf{What the intervals permit.} For students drawn like these and evaluated under this protocol, the
+Random Forest's macro-F1 at threshold 0.5 is higher than Logistic Regression's by roughly 0.03--0.07, and
+it ranks students better independently of the threshold (PR-AUC). At the same time Logistic Regression
+finds about 25 percentage points more of the depressed students, so the forest is not uniformly superior.
+Against Gradient Boosting the interval just reaches zero: the forest is at least as good and probably
+slightly better, but this cannot be claimed at the 95\% level; its better ranking is clearer.
+
+\textbf{What they do not permit.} Only the evaluation students are resampled, not the training sets, so
+the intervals understate the uncertainty of ``algorithm A vs.\ B'' (that would require, for example, a
+corrected resampled $t$-test~\cite{nadeau}); they do not correct for the selection of these two models on
+the same data; they say nothing about the test set or other populations; no multiple-comparison
+correction was applied; and they say nothing about practical or causal importance.
+
+\subsection{Limitations and threats to validity}
+\label{sec:limits}
+
+\textbf{Internal validity.}
+\begin{itemize}
+\item \emph{Selection on the same folds:} over 700 configurations in Q2 and Q4 were tuned on the same 5
+  folds; repeated CV with new seeds and a single test evaluation limit, but do not remove, this optimism.
+\item \emph{One fixed threshold (0.5):} models with and without class weights work at very different
+  operating points; a tuned threshold could change the macro-F1 ranking (ROC-AUC and PR-AUC do not depend
+  on it).
+\item \emph{Flat optima:} an earlier run selected $C=10$ for Logistic Regression and the final run $C=0.1$;
+  the CV curve is flat for $C\geq 0.1$, so scores are unaffected but the tuned value should not be
+  over-interpreted.
+\item \emph{A disclosed change to the selection procedure:} in the first complete run the cost criterion
+  used raw wall-clock times, and re-running the identical notebook flipped the selected model purely
+  through timing noise. The criterion was replaced by an order-of-magnitude rating with the weights
+  unchanged. The test results of that first run had already been seen when this fix was made. The fix
+  moved the selection \emph{away} from the model that scored higher on test, so it cannot have favoured
+  the test winner, but strictly the final test is no longer a fully blind evaluation of the selection
+  procedure.
+\item \emph{Partial uncertainty estimates:} the bootstrap resamples evaluation students only.
+\end{itemize}
+
+\textbf{Construct validity.} The instrument behind \ft{Depression} is undocumented (self-report,
+screening questionnaire or diagnosis?), so the models predict this label, not clinical depression.
+Excluding \ft{Health\_condition} is a judgement; if it were legitimate, the achievable performance is
+underestimated, and the pure 218-student leaf suggests that other artefacts may remain. Only MCAR
+missingness at prediction time was tested; real non-response is probably not random. The
+interpretability and simplicity ratings and the weights are subjective. For the regression study, the
+popularity columns and the cumulative stream count are measured at the same time, and some release years
+are clearly wrong.
+
+\textbf{External validity.} One survey of Bangladeshi students, probably self-selected and cleaned before
+publication, with no time order and no second site; no student IDs, so hidden repeated respondents cannot be
+ruled out. The Spotify data contain only songs that were already among the most streamed of 2023, a
+strongly selected sample.
+
+\textbf{Statistical conclusion validity.} 893 test students (240 \emph{Yes}) give a macro-F1 interval of
+about $\pm0.034$, wider than most differences between candidates; the 191-song regression test set gives
+$R^2$ intervals about $\pm0.13$ wide.
+
+\textbf{Practical and ethical limits.} The selected classifier misses 65 of 240 depressed test students
+(27\%) and flags 262 of 653 non-depressed students (40\%). It is suitable at most as a screening aid that
+prompts human follow-up, never as a diagnostic tool. Error rates were not audited by subgroup beyond the
+error analysis, which already shows much higher miss rates for married and rich-class students.
+
+%====================================================================
+\section{Final model-selection rationale and test-set evaluation}
+%====================================================================
+
+\subsection{Multi-criteria selection (Q5d)}
+
+Five criteria were scored for each candidate. Performance and robustness are measured (repeated-CV
+macro-F1, Table~\ref{tab:q5a}; retention, Table~\ref{tab:q5b}). Interpretability and implementation
+simplicity are expert ratings from 1 to 5: for example, Logistic Regression has one readable log-odds
+coefficient per answer (5) and a standard pipeline (5); the Random Forest needs post-hoc importances,
+which were shown to be misleading (2); Gradient Boosting needs sample-weight plumbing and joint tuning of
+two interacting parameters (simplicity 3). Cost is rated by the \emph{order of magnitude} of the training
+and inference times (5: trains in under 0.1\,s and predicts 1,000 students in under 10\,ms; 3: one of the
+two clearly slower; 2: both slower), because raw wall-clock times varied between runs and could flip the
+selection. Each criterion is min--max scaled across the candidates (swing weighting), and the weights were
+fixed before the scores were combined (Table~\ref{tab:weights}).
+
+\begin{table}[H]
+\centering\small
+\caption{Criterion weights and their justification.}
+\label{tab:weights}
+\begin{tabularx}{\textwidth}{@{}l c X@{}}
+\toprule
+Criterion & Weight & Justification \\
+\midrule
+Predictive performance & 0.40 & The model's job is to find depressed students; macro-F1 gives the minority class equal weight. \\
+Robustness & 0.20 & Survey answers are often skipped; a screening tool must not collapse when they are. \\
+Interpretability & 0.15 & A mental-health screening result must be explainable to students and counsellors and auditable for unfair shortcuts. \\
+Implementation simplicity & 0.15 & Simpler pipelines have fewer places for silent errors and are easier to maintain. \\
+Training / inference cost & 0.10 & All candidates train in about a second and predict in milliseconds, so cost differences matter little at this scale. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\caption{Q5(d) multi-criteria table: raw values, normalised scores and weighted total (timings from the
+final run).}
+\label{tab:q5d}
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{\textwidth}{!}{\begin{tabular}{@{}lccccc c ccccc c@{}}
+\toprule
+ & \multicolumn{5}{c}{Raw} & Train / infer. & \multicolumn{5}{c}{Normalised score} & \\
+\cmidrule(lr){2-6}\cmidrule(lr){8-12}
+Candidate & F1 & Ret. & Int. & Simp. & Cost & (s / ms) & Perf. & Rob. & Int. & Simp. & Cost & \textbf{Total} \\
+\midrule
+\textbf{Logistic Regression} & 0.602 & 0.914 & 5 & 5 & 5 & 0.02 / 1.9 & 0.297 & 0.696 & 1.000 & 1.0 & 1.000 & \textbf{0.658} \\
+Random Forest & 0.649 & 0.919 & 2 & 4 & 2 & 0.60 / 17.4 & 1.000 & 0.848 & 0.000 & 0.5 & 0.000 & 0.645 \\
+Decision Tree & 0.616 & 0.893 & 4 & 5 & 5 & 0.02 / 2.4 & 0.512 & 0.000 & 0.667 & 1.0 & 1.000 & 0.555 \\
+Gradient Boosting & 0.621 & 0.922 & 2 & 3 & 3 & 1.87 / 8.3 & 0.588 & 0.955 & 0.000 & 0.0 & 0.333 & 0.460 \\
+$k$-NN & 0.597 & 0.924 & 2 & 4 & 3 & 0.01 / 31.0 & 0.224 & 1.000 & 0.000 & 0.5 & 0.333 & 0.398 \\
+Categorical NB & 0.582 & 0.911 & 4 & 3 & 5 & 0.01 / 1.8 & 0.000 & 0.594 & 0.667 & 0.0 & 1.000 & 0.319 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Frozen rule and result.} \emph{The candidate with the highest weighted total is selected.} Under
+the chosen weights this is \textbf{Logistic Regression} (0.658), narrowly ahead of the Random Forest
+(0.645). The two are opposites: the forest has the best performance (+0.047 CV macro-F1, confirmed by the
+bootstrap) and good robustness but is the least interpretable and most expensive; Logistic Regression is
+the most interpretable, simplest and cheapest, and finds the most depressed students at the default
+threshold, but its macro-F1 is only average.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q5d_weight_sensitivity.png}
+\caption{One-at-a-time sensitivity: each criterion's weight varies from 0 to 0.8 (the others keep their
+proportions); the top line is the selected model. Dotted lines mark the chosen weights.}
+\label{fig:q5d}
+\end{figure}
+
+\textbf{Sensitivity analysis.} The choice does change with the weights, and the chosen weights lie close
+to the boundary between two models:
+\begin{itemize}
+\item \emph{One weight at a time:} Logistic Regression stays the winner while the performance weight is
+  $\leq 0.41$ (chosen 0.40), robustness is in [0.07, 0.26], interpretability $\geq 0.14$, simplicity
+  $\geq 0.13$ and cost $\geq 0.09$; crossing these hands the win to the Random Forest (only extreme
+  robustness weights give the Decision Tree or $k$-NN).
+\item \emph{Local perturbation} (20,000 Dirichlet weight vectors centred on the chosen weights,
+  concentration 50): Logistic Regression 55.1\%, Random Forest 44.8\%, Decision Tree 0.1\%.
+\item \emph{Any weights} (20,000 uniform Dirichlet draws): Logistic Regression 81.8\%, Random Forest
+  11.3\%, Decision Tree 5.5\%, $k$-NN 1.2\%, Gradient Boosting 0.2\%, Categorical NB 0\%.
+\item \emph{Alternatives:} equal weights or no performance criterion: Logistic Regression; rank scores
+  instead of min--max, performance only, or dropping interpretability, simplicity or cost: Random Forest;
+  dropping robustness: Decision Tree.
+\end{itemize}
+The decision is therefore a value judgement between predictive performance and transparency and simplicity,
+which the table makes explicit. Over all possible weightings, Logistic Regression is the more robust
+choice. It is kept as the selected model because a mental-health screening tool must be explainable to
+students and counsellors, it finds the most depressed students at the default threshold, and it is the
+least likely to fail silently. If a stakeholder weights performance above about 41\%, the Random Forest is
+the defensible alternative. Min--max scaling also stretches small differences (retentions differ by only
+0.03, yet the Decision Tree receives a robustness score of 0), another sign that the two leaders are
+practically tied on the combined criteria.
+
+\subsection{Freeze and final test evaluation (Q5e)}
+
+Before the test set was used, every setting that could otherwise be adjusted was written to
+\ft{outputs/tables/q5e\_frozen\_config.json} with its SHA-256 fingerprint: the hyperparameters of all six
+candidates, the threshold (0.5), the imbalance handling, the weights, the selection rule and the selected
+model. Each frozen candidate and the Dummy were refitted on the full training partition (3,571 students)
+and scored once on the 893 test students; the code asserts that the test cell runs only once. Confidence
+intervals use 5,000 bootstrap resamples of test students, shared by all models.
+
+\begin{table}[H]
+\centering\small
+\caption{Final test evaluation (893 students: 240 Yes / 653 No; threshold 0.5).}
+\label{tab:q5e}
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+Model & Acc. & \textbf{Macro-F1 [95\% CI]} & Prec. Yes & Rec. Yes & ROC-AUC & PR-AUC & CV (Q5a) & Test $-$ CV \\
+\midrule
+\textbf{Logistic Regr.\ (selected)} & 0.634 & \textbf{0.611} [0.579, 0.641] & 0.400 & 0.729 & 0.726 & 0.473 & 0.602 & +0.009 \\
+Categorical NB & 0.735 & 0.585 [0.548, 0.621] & 0.513 & 0.250 & 0.714 & 0.435 & 0.582 & +0.003 \\
+$k$-NN & 0.737 & 0.626 [0.588, 0.661] & 0.515 & 0.358 & 0.721 & 0.440 & 0.597 & +0.029 \\
+Decision Tree & 0.652 & 0.627 [0.595, 0.659] & 0.416 & \textbf{0.738} & 0.717 & 0.420 & 0.616 & +0.011 \\
+Random Forest & 0.729 & 0.661 [0.627, 0.694] & 0.496 & 0.521 & \textbf{0.775} & \textbf{0.524} & 0.649 & +0.012 \\
+Gradient Boosting & 0.722 & \textbf{0.662} [0.628, 0.695] & 0.486 & 0.558 & 0.746 & 0.500 & 0.621 & +0.041 \\
+Dummy (majority) & 0.731 & 0.422 [0.412, 0.432] & 0.000 & 0.000 & 0.500 & 0.269 & 0.422 & 0.000 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{q5e_test_evaluation.png}
+\caption{Left: test macro-F1 with 95\% bootstrap interval (dot and line) next to the CV estimate
+(diamond). Right: test confusion matrix of the selected Logistic Regression.}
+\label{fig:q5e}
+\end{figure}
+
+Paired test-set differences (selected $-$ other, $B=5{,}000$, unit = test student): vs.\ Categorical NB
++0.026 [$-0.017$, +0.067]; vs.\ $k$-NN $-0.015$ [$-0.058$, +0.027]; vs.\ Decision Tree $-0.016$ [$-0.041$,
++0.009]; vs.\ Random Forest $-0.050$ [$-0.084$, $-0.014$]; vs.\ Gradient Boosting $-0.051$ [$-0.089$,
+$-0.013$].
+
+\textbf{Interpretation.}
+\begin{itemize}
+\item \textbf{The CV estimates held up:} every test macro-F1 lies slightly above its repeated-CV estimate
+  (+0.003 to +0.041); for the selected model CV predicted 0.602 and the test gives 0.611.
+\item \textbf{The selected model} finds 175 of 240 depressed students (recall 0.73) at the cost of many false
+  alarms (precision 0.40; 262 of 653 non-depressed students flagged); its ranking ability is moderate
+  (PR-AUC 0.473, 1.8 times the base rate).
+\item \textbf{The trade-off accepted in Q5(d) is confirmed:} both ensembles score about 0.05 higher and the
+  paired intervals exclude zero, the size that Q5(c) estimated out-of-fold (+0.052 [0.033, 0.070]).
+\item \textbf{The selection is not changed after seeing these results.} Replacing the selected model by the
+  test winner (Gradient Boosting, 0.662, practically tied with the Random Forest) would turn its test score
+  into a biased estimate; a post-hoc switch would need a new, untouched test set.
+\item \textbf{Accuracy is misleading once more:} the Dummy (0.731) is ``more accurate'' than the selected
+  model (0.634) while finding no depressed student.
+\end{itemize}
+
+\subsection{Final evaluation of the regression models (Q3)}
+\label{sec:q3test}
+
+The frozen regression models (Ridge and Lasso with the $\alpha$ values of Table~\ref{tab:q3alpha}; tree
+depth 2 without and 5 with popularity columns) were refitted on the 760 training songs and evaluated once
+on the 191 untouched test songs. Intervals come from 2,000 bootstrap resamples of test songs.
+
+\begin{table}[H]
+\centering\small
+\caption{Q3 final test evaluation (191 songs).}
+\label{tab:q3test}
+\resizebox{\textwidth}{!}{\begin{tabular}{@{}llccccccc@{}}
+\toprule
+Version & Model & Val.\ $R^2$ & Test $R^2$ [95\% CI] & MAE (log) & RMSE (log) & MAE (M) & RMSE (M) \\
+\midrule
+\multirow{5}{*}{without} & Dummy & $-0.003$ & $-0.004$ [$-0.045$, 0.000] & 0.370 & 0.475 & 378 & 660 \\
+ & OLS & 0.358 & 0.243 [0.098, 0.373] & 0.311 & 0.412 & 320 & 534 \\
+ & Decision tree & 0.404 & 0.267 [0.143, 0.394] & 0.307 & 0.406 & 323 & 551 \\
+ & Ridge & 0.363 & 0.250 [0.115, 0.379] & 0.310 & 0.410 & 322 & 543 \\
+ & Lasso & 0.369 & 0.243 [0.111, 0.370] & 0.313 & 0.412 & 326 & 545 \\
+\midrule
+\multirow{5}{*}{with} & Dummy & $-0.003$ & $-0.004$ [$-0.050$, 0.000] & 0.370 & 0.475 & 378 & 660 \\
+ & OLS & 0.751 & 0.726 [0.624, 0.817] & 0.175 & 0.248 & 174 & 279 \\
+ & Decision tree & 0.772 & 0.644 [0.499, 0.777] & 0.193 & 0.283 & 194 & 333 \\
+ & Ridge & 0.751 & 0.724 [0.621, 0.812] & 0.175 & 0.249 & 175 & 280 \\
+ & Lasso & 0.761 & 0.723 [0.622, 0.814] & 0.176 & 0.249 & 170 & 288 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\textbf{Without popularity columns} every model beats the Dummy, but a typical test error is a factor of
+about $10^{0.31}\approx 2$ (about 320 million streams). Test $R^2$ (0.24--0.27) is below validation
+(0.36--0.40) for two reasons. First, one extreme test song, \emph{Jhoome Jo Pathaan} (1.4 million streams,
+modified $z=-4.6$ against the training median and MAD), is over-predicted by a factor of about 220; it is
+the same kind of extreme value as \emph{Que Vuelvas}, removed from training, but the test set was
+deliberately left unchanged. As a diagnostic only, removing it gives test $R^2$ of 0.28--0.30. Second, with
+191 songs the 95\% interval is about $\pm0.13$ wide, so the remaining gap is within sampling uncertainty.
+The four models cannot be told apart on the test set.
+
+\textbf{With popularity columns} the linear models keep almost all of their validation performance
+(0.751--0.761 $\rightarrow$ 0.723--0.726; error factor $10^{0.175}\approx 1.5$), while the depth-5 tree
+drops from 0.772 to 0.644: it is the higher-variance model, and its depth was chosen on the same folds that
+produced its validation score. This is the bias--variance pattern of Q3(c) seen once more on new data. OLS,
+Ridge and Lasso are practically identical, matching Q3(d): with 760 songs and moderate correlations the
+cross-validated penalty is weak, and regularisation's value lies in interpretation (Lasso reaches the same
+accuracy with 11--14 of its 29--36 features).
+
+\textbf{Conclusion for Q3.} Without leaky columns, a song's streams can only be predicted to within a
+factor of about 2, and its age is the only strong predictor. The popularity columns raise test $R^2$ from
+about 0.25 to about 0.72, but they measure the same popularity as the target, so such a model would not
+be usable for a new song before release.
+
+%====================================================================
+\section{AI use disclosure}
+%====================================================================
+
+I used an AI assistant (Claude Opus 5.5) while writing the code for this project. I decided which
+analyses to carry out and what each experiment should show; the assistant helped me turn these ideas
+into working Python code and helped me find and fix problems in the logic of the workflow, such as the
+order of the processing steps and making sure that no step used data it should not see. I ran both
+notebooks myself, and every result in this report comes from those runs.
+
+%====================================================================
+\section{References and reproducibility appendix}
+%====================================================================
+
+\begin{thebibliography}{99}\small
+\bibitem{depdata} Student Depression Dataset (survey of university students in Bangladesh; 13 columns), Kaggle.
+\bibitem{spotify} N.~Elgiriyewithana, ``Most Streamed Spotify Songs 2023,'' Kaggle, 2023.
+  \url{https://www.kaggle.com/datasets/nelgiriyewithana/top-spotify-songs-2023}
+\bibitem{cohen} J.~Cohen, \emph{Statistical Power Analysis for the Behavioral Sciences}, 2nd ed.
+  Hillsdale, NJ: Lawrence Erlbaum Associates, 1988.
+\bibitem{dormann} C.~F.~Dormann et al., ``Collinearity: a review of methods to deal with it and a
+  simulation study evaluating their performance,'' \emph{Ecography}, vol.~36, no.~1, pp.~27--46, 2013.
+  \url{https://doi.org/10.1111/j.1600-0587.2012.07348.x}
+\bibitem{bulmer} M.~G.~Bulmer, \emph{Principles of Statistics}. New York: Dover Publications, 1979.
+  ISBN 0-486-63760-3.
+\bibitem{hubert} M.~Hubert and E.~Vandervieren, ``An adjusted boxplot for skewed distributions,''
+  \emph{Computational Statistics \& Data Analysis}, vol.~52, no.~12, pp.~5186--5201, 2008.
+  \url{https://doi.org/10.1016/j.csda.2007.11.008}
+\bibitem{adil} I.~H.~Adil and A.~R.~Irshad, ``A modified approach for detection of outliers,''
+  \emph{Pakistan Journal of Statistics and Operation Research}, vol.~11, no.~1, pp.~91--102, 2015.
+  \url{https://doi.org/10.18187/pjsor.v11i1.500}
+\bibitem{iglewicz} B.~Iglewicz and D.~C.~Hoaglin, \emph{How to Detect and Handle Outliers}. Milwaukee,
+  WI: ASQC Quality Press, 1993.
+\bibitem{nist} NIST/SEMATECH, \emph{e-Handbook of Statistical Methods}, Section 1.3.5.17, ``Detection
+  of Outliers.'' \url{https://itl.nist.gov/div898/handbook/eda/section3/eda35h.htm}
+\bibitem{tukey} J.~W.~Tukey, \emph{Exploratory Data Analysis}. Reading, MA: Addison-Wesley, 1977.
+  ISBN 0-201-07616-0. \url{https://lccn.loc.gov/76005080}
+\bibitem{sklearn} F.~Pedregosa et al., ``Scikit-learn: Machine learning in Python,'' \emph{Journal of
+  Machine Learning Research}, vol.~12, pp.~2825--2830, 2011.
+\bibitem{breiman} L.~Breiman, ``Random forests,'' \emph{Machine Learning}, vol.~45, no.~1, pp.~5--32,
+  2001.
+\bibitem{freund} Y.~Freund and R.~E.~Schapire, ``A decision-theoretic generalization of on-line learning
+  and an application to boosting,'' \emph{Journal of Computer and System Sciences}, vol.~55, no.~1,
+  pp.~119--139, 1997.
+\bibitem{friedman} J.~H.~Friedman, ``Greedy function approximation: a gradient boosting machine,''
+  \emph{Annals of Statistics}, vol.~29, no.~5, pp.~1189--1232, 2001.
+\bibitem{esl} T.~Hastie, R.~Tibshirani and J.~Friedman, \emph{The Elements of Statistical Learning},
+  2nd ed. New York: Springer, 2009.
+\bibitem{efron} B.~Efron and R.~J.~Tibshirani, \emph{An Introduction to the Bootstrap}. New York:
+  Chapman \& Hall, 1993.
+\bibitem{nadeau} C.~Nadeau and Y.~Bengio, ``Inference for the generalization error,'' \emph{Machine
+  Learning}, vol.~52, no.~3, pp.~239--281, 2003.
+\end{thebibliography}
+
+\subsection*{Reproducibility appendix}
+
+\textbf{Repository:} \repolink
+
+\textbf{Files in the submission archive} (\ft{CENG463\_Midterm\_}\studentid\ft{.zip}):
+\begin{itemize}
+\item \ft{Q1\_2\_4\_5-sourceCode.ipynb} -- Questions 1, 2, 4 and 5 (student depression classification);
+\item \ft{Q3-sourceCode.ipynb} -- Question 3 (Spotify regression);
+\item \ft{Student\_Depression\_Dataset.csv}, \ft{spotify-2023.csv} -- the two datasets;
+\item \ft{README.txt} -- set-up and run instructions;
+\item \ft{requirements.txt}, \ft{environment.txt} -- pinned packages and hardware/software summary;
+\item \ft{report/} -- \ft{report.pdf}, its LaTeX source \ft{report.tex} and the \ft{figures/} it uses.
+\end{itemize}
+Running the notebooks creates \ft{outputs/figures/} and \ft{outputs/tables/} (classification, including
+\ft{q5e\_frozen\_config.json}) and \ft{figures/} (regression) next to the notebooks.
+
+\textbf{Commands to reproduce} (Anaconda, Python 3.13), run in Anaconda Prompt inside the extracted
+folder:
+\begin{verbatim}
+conda create -n ceng463 python=3.13
+conda activate ceng463
+pip install -r requirements.txt
+jupyter nbconvert --to notebook --execute --inplace Q1_2_4_5-sourceCode.ipynb
+jupyter nbconvert --to notebook --execute --inplace Q3-sourceCode.ipynb
+\end{verbatim}
+Alternatively start \ft{jupyter notebook}, open each notebook and run \emph{Kernel $\rightarrow$
+Restart \& Run All}. The zip must be extracted first, and the CSV files must stay in the same folder as
+the notebooks. Each notebook runs top to bottom; the test-set cell of \ft{Q1\_2\_4\_5-sourceCode.ipynb}
+refuses to run twice in one session.
+
+\textbf{Key configuration.} Seeds: 23 (classification splits, CV, models, bootstrap), 123 (repeated CV),
+37 (regression split and CV). Selection metrics: macro-F1 (classification), RMSE on
+$\log_{10}$(streams) (regression). Decision threshold 0.5. Search spaces: Table~\ref{tab:grids}. The
+SHA-256 fingerprint of the frozen configuration changes between runs because the file records the
+time at which it was frozen; the settings themselves are identical. Wall-clock timings vary between
+runs, which is why the cost criterion uses an order-of-magnitude rating.
+
+\end{document}

@@ -1,0 +1,14 @@
+Date: 2026-12-07
+OS: Windows-11-10.0.26300-SP0
+CPU: Intel64 Family 6 Model 183 Stepping 1, GenuineIntel
+CPU cores (physical / logical): 14 / 20
+RAM: 15.7 GB
+GPU: not used (all models run on the CPU)
+Python: 3.13.5
+numpy: 2.3.3
+pandas: 2.2.3
+matplotlib: 3.10.6
+scipy: 1.16.2
+scikit-learn: 1.6.1
+ipykernel: 7.2.0
+notebook: 7.5.7
